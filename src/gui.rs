@@ -1,0 +1,1201 @@
+use crate::audio::{ControlCommand, HudState, LiveAudioConfig, LiveSession};
+use crate::config::{
+    BedOption, CONFIG_FILENAME, TacnetConfig, format_bed_label, resolve_bed_path, scan_beds_dir,
+    to_portable_path,
+};
+use crate::director::DirectorConfig;
+use crate::export::{ExportOptions, ExportReport, run_export};
+use crate::manifest::{BattlePhase, Manifest};
+use anyhow::Result;
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
+use rand::Rng;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    LiveNet,
+    OfflineExport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Flac,
+    Opus,
+}
+
+struct ExportJobState {
+    running: bool,
+    progress_permille: Arc<AtomicU32>,
+    cancel_flag: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<ExportReport, String>>>>,
+    last_report: Option<ExportReport>,
+    last_error: Option<String>,
+}
+
+impl Default for ExportJobState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            progress_permille: Arc::new(AtomicU32::new(0)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+            last_report: None,
+            last_error: None,
+        }
+    }
+}
+
+pub struct GuiLaunchArgs {
+    pub base_dir: PathBuf,
+    pub assets_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub config: TacnetConfig,
+    pub seed: u64,
+    pub manifest: Result<Manifest, String>,
+}
+
+pub fn run_gui(args: GuiLaunchArgs) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("TACNET DIRECTOR")
+            .with_inner_size([1080.0, 740.0])
+            .with_min_inner_size([840.0, 580.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "TACNET DIRECTOR",
+        options,
+        Box::new(move |cc| {
+            apply_tactical_theme(&cc.egui_ctx);
+            Ok(Box::new(TacnetApp::new(args)))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to launch desktop GUI: {}", e))?;
+
+    Ok(())
+}
+
+fn apply_tactical_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(13, 17, 21);
+    visuals.panel_fill = Color32::from_rgb(13, 17, 21);
+    visuals.faint_bg_color = Color32::from_rgb(20, 26, 32);
+    visuals.extreme_bg_color = Color32::from_rgb(9, 12, 15);
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(22, 28, 35);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(42, 54, 66));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(28, 36, 45);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 68, 84));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 52, 64);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(76, 175, 118));
+    visuals.widgets.active.bg_fill = Color32::from_rgb(44, 72, 58);
+    visuals.selection.bg_fill = Color32::from_rgb(34, 96, 66);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(110, 231, 160));
+    ctx.set_visuals(visuals);
+}
+
+struct TacnetApp {
+    base_dir: PathBuf,
+    assets_dir: PathBuf,
+    config_path: PathBuf,
+    config: TacnetConfig,
+    beds: Vec<BedOption>,
+    manifest: Option<Manifest>,
+    startup_error: Option<String>,
+    session: Option<LiveSession>,
+    tab: ActiveTab,
+    auto_scroll: bool,
+    seed: u64,
+
+    // Export tab state
+    export_minutes: f64,
+    export_seed_text: String,
+    export_start_phase: u8,
+    export_include_bed: bool,
+    export_eas_enabled: bool,
+    export_format: ExportFormat,
+    export_out_path: PathBuf,
+    export_job: ExportJobState,
+}
+
+impl TacnetApp {
+    fn new(args: GuiLaunchArgs) -> Self {
+        let mut config = args.config.sanitized();
+        let beds = scan_beds_dir(&args.base_dir, &args.assets_dir);
+
+        // If no bed was configured yet and `assets/beds/` has a loop, auto-select the first one
+        if config.selected_bed.is_none() {
+            if let Some(first) = beds.first() {
+                config.selected_bed = Some(first.stored_path.clone());
+            }
+        }
+
+        let resolved_bed = config
+            .selected_bed
+            .as_deref()
+            .map(|s| resolve_bed_path(&args.base_dir, s))
+            .filter(|p| p.exists());
+
+        let (manifest_opt, session_opt, startup_error) = match args.manifest {
+            Ok(m) => {
+                let start_phase =
+                    BattlePhase::from_number(config.start_phase).unwrap_or(BattlePhase::Screening);
+                let live_cfg = LiveAudioConfig {
+                    director_cfg: DirectorConfig {
+                        seed: args.seed,
+                        arc_minutes: config.arc_minutes,
+                        start_phase,
+                        no_eas: !config.eas_enabled,
+                    },
+                    bed_path: resolved_bed,
+                    bed_enabled: config.bed_enabled,
+                    radio_vol: config.radio_vol,
+                    bed_vol: config.bed_vol,
+                    rf_noise_db: config.rf_noise_db,
+                    rf_noise_muted: config.rf_noise_muted,
+                };
+                match LiveSession::start(m.clone(), live_cfg) {
+                    Ok(sess) => (Some(m), Some(sess), None),
+                    Err(e) => (Some(m), None, Some(format!("Audio engine failed: {}", e))),
+                }
+            }
+            Err(err) => (None, None, Some(err)),
+        };
+
+        let default_export_path = args.base_dir.join("tacnet_session_30m.flac");
+        let export_seed_text = args.seed.to_string();
+        let export_start_phase = config.start_phase;
+        let export_include_bed = config.bed_enabled && config.selected_bed.is_some();
+        let export_eas_enabled = config.eas_enabled;
+
+        Self {
+            base_dir: args.base_dir,
+            assets_dir: args.assets_dir,
+            config_path: args.config_path,
+            config,
+            beds,
+            manifest: manifest_opt,
+            startup_error,
+            session: session_opt,
+            tab: ActiveTab::LiveNet,
+            auto_scroll: true,
+            seed: args.seed,
+            export_minutes: 30.0,
+            export_seed_text,
+            export_start_phase,
+            export_include_bed,
+            export_eas_enabled,
+            export_format: ExportFormat::Flac,
+            export_out_path: default_export_path,
+            export_job: ExportJobState::default(),
+        }
+    }
+
+    fn save_config(&self) {
+        let _ = self.config.save_to(&self.config_path);
+    }
+
+    fn current_bed_label(&self) -> String {
+        match self.config.selected_bed.as_deref() {
+            None => "None (Radio Only)".to_string(),
+            Some(stored) => {
+                if let Some(opt) = self.beds.iter().find(|b| b.stored_path == stored) {
+                    opt.label.clone()
+                } else {
+                    format_bed_label(&PathBuf::from(stored))
+                }
+            }
+        }
+    }
+
+    fn apply_bed_selection(&mut self, stored_path: Option<String>) {
+        self.config.selected_bed = stored_path.clone();
+        if let Some(sess) = &self.session {
+            let resolved = stored_path.map(|s| resolve_bed_path(&self.base_dir, &s));
+            sess.controls.send(ControlCommand::SwapBed(resolved));
+        }
+        self.save_config();
+    }
+
+    fn toggle_bed(&mut self) {
+        self.config.bed_enabled = !self.config.bed_enabled;
+        if let Some(sess) = &self.session {
+            sess.controls.set_bed_enabled(self.config.bed_enabled);
+        }
+        self.save_config();
+    }
+
+    fn handle_hotkeys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            if let Some(sess) = &self.session {
+                sess.controls.toggle_pause();
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::N)) {
+            if let Some(sess) = &self.session {
+                sess.controls.send(ControlCommand::SkipClip);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::E)) {
+            if let Some(sess) = &self.session {
+                sess.controls.send(ControlCommand::EscalatePhase);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            if let Some(sess) = &self.session {
+                sess.controls.send(ControlCommand::TriggerFreqHop);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+            self.toggle_bed();
+        }
+    }
+
+    fn poll_export_job(&mut self) {
+        if !self.export_job.running {
+            return;
+        }
+        let finished = self
+            .export_job
+            .result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(res) = finished {
+            self.export_job.running = false;
+            match res {
+                Ok(rep) => {
+                    self.export_job.last_report = Some(rep);
+                    self.export_job.last_error = None;
+                }
+                Err(e) => {
+                    self.export_job.last_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn start_background_export(&mut self) {
+        let Some(manifest) = self.manifest.clone() else {
+            self.export_job.last_error =
+                Some("No valid audio pack loaded (assets/manifest.json missing).".to_string());
+            return;
+        };
+        let parsed_seed: u64 = self.export_seed_text.trim().parse().unwrap_or_else(|_| {
+            let mut rng = rand::rng();
+            rng.random::<u64>()
+        });
+        let start_phase =
+            BattlePhase::from_number(self.export_start_phase).unwrap_or(BattlePhase::Screening);
+
+        let mut out_path = self.export_out_path.clone();
+        match self.export_format {
+            ExportFormat::Flac => out_path.set_extension("flac"),
+            ExportFormat::Opus => out_path.set_extension("opus"),
+        };
+        self.export_out_path = out_path.clone();
+
+        let bed_path = if self.export_include_bed {
+            self.config
+                .selected_bed
+                .as_deref()
+                .map(|s| resolve_bed_path(&self.base_dir, s))
+                .filter(|p| p.exists())
+        } else {
+            None
+        };
+
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result_slot = Arc::new(Mutex::new(None));
+
+        self.export_job = ExportJobState {
+            running: true,
+            progress_permille: Arc::clone(&progress),
+            cancel_flag: Arc::clone(&cancel),
+            result: Arc::clone(&result_slot),
+            last_report: None,
+            last_error: None,
+        };
+
+        let opts = ExportOptions {
+            minutes: self.export_minutes.clamp(0.1, 240.0),
+            out_path,
+            also_opus: false,
+            director_cfg: DirectorConfig {
+                seed: parsed_seed,
+                arc_minutes: self.config.arc_minutes,
+                start_phase,
+                no_eas: !self.export_eas_enabled,
+            },
+            bed_path,
+            radio_vol: self.config.radio_vol,
+            bed_vol: self.config.bed_vol,
+            rf_noise_db: self.config.rf_noise_db,
+            rf_noise_muted: self.config.rf_noise_muted,
+            progress_permille: Some(progress),
+            cancel_flag: Some(cancel),
+        };
+
+        thread::spawn(move || {
+            let res = run_export(manifest, &opts).map_err(|e| format!("{:#}", e));
+            if let Ok(mut g) = result_slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    fn draw_header(&mut self, ui: &mut egui::Ui, snap: Option<&HudState>) {
+        let card = Frame::new()
+            .fill(Color32::from_rgb(18, 24, 30))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(44, 60, 74)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 9));
+
+        card.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Title & status
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("TACNET DIRECTOR")
+                                .strong()
+                                .size(19.0)
+                                .color(Color32::from_rgb(106, 226, 152)),
+                        );
+                        ui.add_space(8.0);
+                        if let Some(st) = snap {
+                            let badge_color = match st.phase {
+                                BattlePhase::Screening => Color32::from_rgb(40, 110, 90),
+                                BattlePhase::ContactRoe => Color32::from_rgb(140, 110, 32),
+                                BattlePhase::HeavySupport => Color32::from_rgb(165, 84, 28),
+                                BattlePhase::AttritionBrokenArrow => Color32::from_rgb(165, 42, 42),
+                                BattlePhase::EvacHammerdown => Color32::from_rgb(190, 28, 62),
+                            };
+                            Frame::new()
+                                .fill(badge_color)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(st.phase.badge_label())
+                                            .strong()
+                                            .size(11.5)
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "SEC {:02}  |  {}  |  SEED {}",
+                                    st.sector,
+                                    fmt_hhmmss(st.elapsed_s),
+                                    st.seed
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(Color32::from_rgb(160, 178, 194)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("OFFLINE  |  SEED {}", self.seed))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(220, 120, 100)),
+                            );
+                        }
+                    });
+
+                    if let Some(st) = snap {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "OUT: {} @ {} Hz ({}ch)",
+                                    st.device_name, st.device_sr, st.device_channels
+                                ))
+                                .size(11.0)
+                                .color(Color32::from_rgb(122, 142, 158)),
+                            );
+                            ui.add_space(10.0);
+                            let bar = egui::ProgressBar::new(st.phase_progress as f32)
+                                .desired_width(140.0)
+                                .desired_height(10.0)
+                                .text(format!("Arc {:.0}%", st.phase_progress * 100.0));
+                            ui.add(bar);
+                        });
+                    }
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Stereo VU Meter + Brickwall Limiter LED
+                    let (l_db, r_db, lim_on, gr_db) = snap
+                        .map(|s| (s.peak_l_dbfs, s.peak_r_dbfs, s.limiter_active, s.limiter_gr_db))
+                        .unwrap_or((-60.0, -60.0, false, 0.0));
+
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let led_bg = if lim_on {
+                                Color32::from_rgb(215, 65, 50)
+                            } else {
+                                Color32::from_rgb(30, 44, 38)
+                            };
+                            let led_fg = if lim_on {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(110, 150, 128)
+                            };
+                            Frame::new()
+                                .fill(led_bg)
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    let txt = if lim_on {
+                                        format!("LIM -1.5 dBFS (-{:.1} dB)", gr_db)
+                                    } else {
+                                        "LIM -1.5 dBFS OK".to_string()
+                                    };
+                                    ui.label(RichText::new(txt).monospace().size(10.5).color(led_fg));
+                                });
+                        });
+                        ui.add_space(4.0);
+                        draw_vu_row(ui, "L", l_db);
+                        ui.add_space(2.0);
+                        draw_vu_row(ui, "R", r_db);
+                    });
+                });
+            });
+        });
+    }
+
+    fn draw_live_tab(&mut self, ui: &mut egui::Ui, snap: Option<&HudState>) {
+        // If no manifest was found, display a clean, actionable setup card
+        if let Some(err) = &self.startup_error {
+            Frame::new()
+                .fill(Color32::from_rgb(46, 24, 24))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(180, 72, 72)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("AUDIO PACK NOT LOADED")
+                            .strong()
+                            .color(Color32::from_rgb(255, 140, 128)),
+                    );
+                    ui.label(err);
+                    ui.label(
+                        RichText::new(
+                            "Place a valid assets/manifest.json with clips/ and sfx/ next to tacnet-director.exe \
+                             (see assets/manifest.example.json and README.md).",
+                        )
+                        .color(Color32::from_rgb(200, 210, 218)),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+
+        // Control Deck: Two columns (Left: Transport & Radio Mix, Right: Dedicated Ambience Bed)
+        ui.columns(2, |cols| {
+            // Left card: Transport & Radio Mix
+            Frame::new()
+                .fill(Color32::from_rgb(18, 24, 30))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(40, 52, 64)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(&mut cols[0], |ui| {
+                    ui.label(
+                        RichText::new("NET TRANSPORT & RADIO MIX")
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(120, 200, 160)),
+                    );
+                    ui.add_space(6.0);
+
+                    let paused = snap.map(|s| s.paused).unwrap_or(false);
+                    ui.horizontal_wrapped(|ui| {
+                        let play_label = if paused { "▶ Resume [Space]" } else { "⏸ Pause [Space]" };
+                        if ui.button(RichText::new(play_label).strong()).clicked() {
+                            if let Some(sess) = &self.session {
+                                sess.controls.toggle_pause();
+                            }
+                        }
+                        if ui.button("⏭ Skip [N]").clicked() {
+                            if let Some(sess) = &self.session {
+                                sess.controls.send(ControlCommand::SkipClip);
+                            }
+                        }
+                        if ui.button("⬆ Escalate [E]").clicked() {
+                            if let Some(sess) = &self.session {
+                                sess.controls.send(ControlCommand::EscalatePhase);
+                            }
+                        }
+                        if ui.button("📡 Freq Hop [F]").clicked() {
+                            if let Some(sess) = &self.session {
+                                sess.controls.send(ControlCommand::TriggerFreqHop);
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Phase:");
+                        let mut selected_p = self.config.start_phase;
+                        egui::ComboBox::from_id_salt("start_phase_combo")
+                            .selected_text(
+                                BattlePhase::from_number(selected_p)
+                                    .unwrap_or(BattlePhase::Screening)
+                                    .display_name(),
+                            )
+                            .width(210.0)
+                            .show_ui(ui, |ui| {
+                                for p in BattlePhase::ALL {
+                                    if ui
+                                        .selectable_value(&mut selected_p, p.number(), p.display_name())
+                                        .clicked()
+                                    {
+                                        self.config.start_phase = p.number();
+                                        if let Some(sess) = &self.session {
+                                            sess.controls.send(ControlCommand::SetPhase(p));
+                                        }
+                                        self.save_config();
+                                    }
+                                }
+                            });
+
+                        ui.add_space(8.0);
+                        let mut eas = self.config.eas_enabled;
+                        if ui.checkbox(&mut eas, "EAS Alert Tone (-6 dB)").changed() {
+                            self.config.eas_enabled = eas;
+                            if let Some(sess) = &self.session {
+                                sess.controls.send(ControlCommand::SetEasEnabled(eas));
+                            }
+                            self.save_config();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    // Radio Volume 0..150%
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Radio Vol: {:3.0}%", self.config.radio_vol * 100.0));
+                        let mut rv_pct = self.config.radio_vol * 100.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut rv_pct, 0.0..=150.0)
+                                    .show_value(false)
+                                    .step_by(1.0),
+                            )
+                            .changed()
+                        {
+                            self.config.radio_vol = rv_pct / 100.0;
+                            if let Some(sess) = &self.session {
+                                sess.controls.set_radio_vol(self.config.radio_vol);
+                            }
+                            self.save_config();
+                        }
+                    });
+
+                    // RF Receiver Noise Floor (-60..-25 dBFS) + Mute
+                    ui.horizontal(|ui| {
+                        let rf_txt = if self.config.rf_noise_muted {
+                            "RF Noise: MUTED".to_string()
+                        } else {
+                            format!("RF Noise: {:3.0} dBFS", self.config.rf_noise_db)
+                        };
+                        ui.label(rf_txt);
+                        let mut rf_db = self.config.rf_noise_db;
+                        let mut changed = ui
+                            .add_enabled(
+                                !self.config.rf_noise_muted,
+                                egui::Slider::new(&mut rf_db, -60.0..=-25.0)
+                                    .show_value(false)
+                                    .step_by(1.0),
+                            )
+                            .changed();
+                        let mut muted = self.config.rf_noise_muted;
+                        if ui.checkbox(&mut muted, "Mute").changed() {
+                            changed = true;
+                        }
+                        if changed {
+                            self.config.rf_noise_db = rf_db;
+                            self.config.rf_noise_muted = muted;
+                            if let Some(sess) = &self.session {
+                                sess.controls.send(ControlCommand::SetRfNoise {
+                                    db: rf_db,
+                                    muted,
+                                });
+                            }
+                            self.save_config();
+                        }
+                    });
+                });
+
+            // Right card: Dedicated Ambience Bed Panel
+            Frame::new()
+                .fill(Color32::from_rgb(18, 24, 30))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(40, 52, 64)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(&mut cols[1], |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("AMBIENCE BED (CLICK-FREE 30ms RAMP)")
+                                .strong()
+                                .size(12.0)
+                                .color(Color32::from_rgb(120, 200, 160)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let is_on = self.config.bed_enabled;
+                            let btn_color = if is_on {
+                                Color32::from_rgb(36, 132, 82)
+                            } else {
+                                Color32::from_rgb(76, 42, 42)
+                            };
+                            let btn_text = if is_on { "BED: ON  [B]" } else { "BED: OFF [B]" };
+                            let btn = egui::Button::new(
+                                RichText::new(btn_text).strong().color(Color32::WHITE),
+                            )
+                            .fill(btn_color)
+                            .min_size(Vec2::new(108.0, 24.0));
+                            if ui.add(btn).clicked() {
+                                self.toggle_bed();
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Loop:");
+                        let current_label = self.current_bed_label();
+                        let mut newly_picked: Option<Option<String>> = None;
+                        egui::ComboBox::from_id_salt("bed_selector_combo")
+                            .selected_text(current_label)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.config.selected_bed.is_none(),
+                                        "None (Radio Only)",
+                                    )
+                                    .clicked()
+                                {
+                                    newly_picked = Some(None);
+                                }
+                                for opt in &self.beds {
+                                    let sel = self.config.selected_bed.as_deref()
+                                        == Some(opt.stored_path.as_str());
+                                    if ui.selectable_label(sel, &opt.label).clicked() {
+                                        newly_picked = Some(Some(opt.stored_path.clone()));
+                                    }
+                                }
+                            });
+                        if let Some(pick) = newly_picked {
+                            self.apply_bed_selection(pick);
+                        }
+
+                        if ui.button("Browse...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Audio Loops", &["opus", "ogg", "flac", "wav", "mp3"])
+                                .pick_file()
+                            {
+                                let stored = to_portable_path(&self.base_dir, &path);
+                                self.beds = scan_beds_dir(&self.base_dir, &self.assets_dir);
+                                self.apply_bed_selection(Some(stored));
+                                if !self.config.bed_enabled {
+                                    self.toggle_bed();
+                                }
+                            }
+                        }
+
+                        if ui
+                            .button("↻")
+                            .on_hover_text("Rescan assets/beds/")
+                            .clicked()
+                        {
+                            self.beds = scan_beds_dir(&self.base_dir, &self.assets_dir);
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Bed Vol: {:3.0}%", self.config.bed_vol * 100.0));
+                        let mut bv_pct = self.config.bed_vol * 100.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut bv_pct, 0.0..=100.0)
+                                    .show_value(false)
+                                    .step_by(1.0),
+                            )
+                            .changed()
+                        {
+                            self.config.bed_vol = bv_pct / 100.0;
+                            if let Some(sess) = &self.session {
+                                sess.controls.set_bed_vol(self.config.bed_vol);
+                            }
+                            self.save_config();
+                        }
+                    });
+
+                    if let Some(err) = snap.and_then(|s| s.bed_error.as_deref()) {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(err)
+                                .size(11.0)
+                                .color(Color32::from_rgb(240, 120, 100)),
+                        );
+                    } else if self.beds.is_empty() && self.config.selected_bed.is_none() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Drop seamless .opus/.flac/.ogg loops into assets/beds/ or click Browse...")
+                                .size(11.0)
+                                .color(Color32::from_rgb(130, 146, 160)),
+                        );
+                    }
+                });
+        });
+
+        ui.add_space(8.0);
+
+        // Active Radio Threads Panel
+        Frame::new()
+            .fill(Color32::from_rgb(18, 24, 30))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(40, 52, 64)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("ACTIVE HALF-DUPLEX RADIO THREADS")
+                        .strong()
+                        .size(12.0)
+                        .color(Color32::from_rgb(120, 200, 160)),
+                );
+                ui.add_space(4.0);
+                ui.columns(3, |cols| {
+                    for slot in 0..3 {
+                        let thread_opt = snap.and_then(|s| s.active_threads.get(slot));
+                        let (bg, border, state_txt, state_col) = match thread_opt {
+                            Some(t) if t.is_transmitting => (
+                                Color32::from_rgb(20, 42, 32),
+                                Color32::from_rgb(76, 198, 126),
+                                "[ACTIVE]",
+                                Color32::from_rgb(106, 236, 154),
+                            ),
+                            Some(t) if t.waiting_interleave => (
+                                Color32::from_rgb(36, 32, 20),
+                                Color32::from_rgb(186, 148, 56),
+                                "[HOLDING]",
+                                Color32::from_rgb(236, 196, 88),
+                            ),
+                            Some(_) => (
+                                Color32::from_rgb(22, 28, 36),
+                                Color32::from_rgb(68, 86, 106),
+                                "[QUEUED]",
+                                Color32::from_rgb(156, 178, 200),
+                            ),
+                            None => (
+                                Color32::from_rgb(15, 19, 24),
+                                Color32::from_rgb(32, 42, 52),
+                                "[IDLE]",
+                                Color32::from_rgb(90, 104, 118),
+                            ),
+                        };
+
+                        Frame::new()
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(&mut cols[slot], |ui| {
+                                if let Some(t) = thread_opt {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(state_txt).strong().monospace().size(11.0).color(state_col));
+                                        ui.label(
+                                            RichText::new(&t.title)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(Color32::WHITE),
+                                        );
+                                    });
+                                    let frac = (t.current_turn as f32) / (t.total_turns.max(1) as f32);
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_height(11.0)
+                                            .text(format!("Turn {}/{}", t.current_turn, t.total_turns)),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("{} Channel slot {} standing by", state_txt, slot + 1))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(state_col),
+                                    );
+                                }
+                            });
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // Current Live Transmission Banner + Scrolling Live Comms Log
+        Frame::new()
+            .fill(Color32::from_rgb(14, 19, 24))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(40, 52, 64)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("LIVE COMMS TRANSCRIPT LOG")
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(120, 200, 160)),
+                    );
+                    if let Some(st) = snap {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "NOW TX: <{}>  ({})",
+                                st.current_speaker, st.current_exchange
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(240, 212, 118)),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Clear").clicked() {
+                            if let Some(sess) = &self.session {
+                                sess.controls.send(ControlCommand::ClearHistory);
+                            }
+                        }
+                        ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+                    });
+                });
+
+                ui.separator();
+
+                let scroll_height = ui.available_height().max(140.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(scroll_height)
+                    .stick_to_bottom(self.auto_scroll)
+                    .show(ui, |ui| {
+                        if let Some(st) = snap {
+                            for line in &st.history {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("[{}]", fmt_hhmmss(line.timestamp_s)))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(112, 134, 152)),
+                                    );
+                                    let spk_color = if line.is_system {
+                                        Color32::from_rgb(240, 96, 96)
+                                    } else {
+                                        Color32::from_rgb(106, 226, 152)
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("<{}>", line.speaker))
+                                            .strong()
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(spk_color),
+                                    );
+                                    ui.label(
+                                        RichText::new(&line.text)
+                                            .size(12.5)
+                                            .color(if line.is_system {
+                                                Color32::from_rgb(248, 174, 150)
+                                            } else {
+                                                Color32::from_rgb(224, 232, 238)
+                                            }),
+                                    );
+                                });
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn draw_export_tab(&mut self, ui: &mut egui::Ui) {
+        Frame::new()
+            .fill(Color32::from_rgb(18, 24, 30))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(40, 52, 64)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("OFFLINE SESSION EXPORTER (FASTER-THAN-REALTIME)")
+                        .strong()
+                        .size(14.0)
+                        .color(Color32::from_rgb(106, 226, 152)),
+                );
+                ui.label(
+                    RichText::new(
+                        "Renders a unique, deterministic radio session using the exact live DSP, Ambience Bed, and -1.5 dBFS brickwall limiter.",
+                    )
+                    .color(Color32::from_rgb(156, 174, 188)),
+                );
+                ui.add_space(12.0);
+
+                egui::Grid::new("export_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("Duration (minutes):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.export_minutes)
+                                .range(0.5..=240.0)
+                                .speed(0.5)
+                                .suffix(" min"),
+                        );
+                        ui.end_row();
+
+                        ui.label("PRNG Seed:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.export_seed_text)
+                                    .desired_width(180.0),
+                            );
+                            if ui.button("Randomize").clicked() {
+                                let mut rng = rand::rng();
+                                self.export_seed_text = rng.random::<u64>().to_string();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Starting Phase:");
+                        egui::ComboBox::from_id_salt("export_phase_combo")
+                            .selected_text(
+                                BattlePhase::from_number(self.export_start_phase)
+                                    .unwrap_or(BattlePhase::Screening)
+                                    .display_name(),
+                            )
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for p in BattlePhase::ALL {
+                                    ui.selectable_value(
+                                        &mut self.export_start_phase,
+                                        p.number(),
+                                        p.display_name(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Output Format:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.export_format,
+                                ExportFormat::Flac,
+                                "FLAC (Pure Rust, lossless)",
+                            );
+                            ui.radio_value(
+                                &mut self.export_format,
+                                ExportFormat::Opus,
+                                "Opus 128k (mobile, via ffmpeg)",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Audio Options:");
+                        let bed_lbl = self.current_bed_label();
+                        ui.horizontal(|ui| {
+                            let has_bed = self.config.selected_bed.is_some();
+                            ui.add_enabled(
+                                has_bed,
+                                egui::Checkbox::new(
+                                    &mut self.export_include_bed,
+                                    format!("Include Ambience Bed ({})", bed_lbl),
+                                ),
+                            );
+                            ui.checkbox(&mut self.export_eas_enabled, "Include EAS Alert Tone");
+                        });
+                        ui.end_row();
+
+                        ui.label("Save Path:");
+                        ui.horizontal(|ui| {
+                            let mut path_str = self.export_out_path.to_string_lossy().to_string();
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut path_str).desired_width(380.0))
+                                .changed()
+                            {
+                                self.export_out_path = PathBuf::from(path_str);
+                            }
+                            if ui.button("Save As...").clicked() {
+                                let (label, ext) = match self.export_format {
+                                    ExportFormat::Flac => ("FLAC Audio", "flac"),
+                                    ExportFormat::Opus => ("Opus Audio", "opus"),
+                                };
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter(label, &[ext])
+                                    .set_file_name(format!(
+                                        "tacnet_session_{}m.{}",
+                                        self.export_minutes.round() as u32,
+                                        ext
+                                    ))
+                                    .save_file()
+                                {
+                                    self.export_out_path = p;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let can_start = !self.export_job.running && self.manifest.is_some();
+                    if ui
+                        .add_enabled(
+                            can_start,
+                            egui::Button::new(RichText::new("Render Session").strong())
+                                .fill(Color32::from_rgb(36, 128, 78))
+                                .min_size(Vec2::new(150.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        self.start_background_export();
+                    }
+
+                    if self.export_job.running {
+                        if ui.button("Cancel").clicked() {
+                            self.export_job.cancel_flag.store(true, Ordering::Relaxed);
+                        }
+                        let pm = self.export_job.progress_permille.load(Ordering::Relaxed);
+                        let frac = (pm as f32) / 1000.0;
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(280.0)
+                                .show_percentage(),
+                        );
+                    }
+                });
+
+                if let Some(err) = &self.export_job.last_error {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("Export failed: {}", err))
+                            .color(Color32::from_rgb(245, 110, 100)),
+                    );
+                }
+
+                if let Some(rep) = &self.export_job.last_report {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(Color32::from_rgb(18, 38, 28))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(66, 168, 110)))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("EXPORT COMPLETE")
+                                    .strong()
+                                    .color(Color32::from_rgb(112, 238, 158)),
+                            );
+                            ui.label(format!("Audio file : {}", rep.out_path.display()));
+                            ui.label(format!("Transcript : {}", rep.transcript_path.display()));
+                            ui.label(format!(
+                                "Metrics    : {:.1}s | {} transmissions | RMS {:.2} dBFS | Peak {:.2} dBFS",
+                                rep.duration_s, rep.transmissions, rep.rms_dbfs, rep.peak_dbfs
+                            ));
+                        });
+                }
+            });
+    }
+}
+
+impl eframe::App for TacnetApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_hotkeys(ctx);
+        self.poll_export_job();
+
+        // Keep VU meters, clocks, and transcript log updating smoothly at ~25 FPS
+        ctx.request_repaint_after(Duration::from_millis(40));
+
+        let snap = self
+            .session
+            .as_ref()
+            .and_then(|s| s.hud_state.lock().ok().map(|g| g.clone()));
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.draw_header(ui, snap.as_ref());
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, ActiveTab::LiveNet, "📻 LIVE NET");
+                ui.selectable_value(&mut self.tab, ActiveTab::OfflineExport, "💾 OFFLINE EXPORT");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Config: {}", CONFIG_FILENAME))
+                            .size(10.5)
+                            .color(Color32::from_rgb(100, 118, 134)),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+
+            match self.tab {
+                ActiveTab::LiveNet => self.draw_live_tab(ui, snap.as_ref()),
+                ActiveTab::OfflineExport => self.draw_export_tab(ui),
+            }
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_config();
+        if let Some(sess) = &mut self.session {
+            sess.shutdown();
+        }
+    }
+}
+
+fn draw_vu_row(ui: &mut egui::Ui, label: &str, dbfs: f32) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .monospace()
+                .size(10.5)
+                .color(Color32::from_rgb(150, 170, 185)),
+        );
+        let norm = ((dbfs + 48.0) / 48.0).clamp(0.0, 1.0);
+        let desired = Vec2::new(128.0, 8.0);
+        let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 2.0, Color32::from_rgb(10, 14, 18));
+        let fill_w = rect.width() * norm;
+        if fill_w > 0.5 {
+            let color = if dbfs > -3.0 {
+                Color32::from_rgb(235, 76, 62)
+            } else if dbfs > -10.0 {
+                Color32::from_rgb(236, 190, 62)
+            } else {
+                Color32::from_rgb(66, 212, 128)
+            };
+            let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            painter.rect_filled(fill_rect, 2.0, color);
+        }
+        ui.label(
+            RichText::new(format!("{:5.1}", dbfs.max(-60.0)))
+                .monospace()
+                .size(10.0)
+                .color(Color32::from_rgb(142, 160, 176)),
+        );
+    });
+}
+
+fn fmt_hhmmss(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    format!("{:02}:{:02}:{:02}", h, m, s)
+}

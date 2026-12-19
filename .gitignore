@@ -1,0 +1,18 @@
+/target/
+/_ingest_work/
+/dist/
+tacnet_config.json
+
+# Private / user-supplied audio packs (excluded from public repository)
+assets/clips/
+assets/sfx/
+assets/beds/
+assets/manifest.json
+
+# Audio & export outputs
+*.flac
+*.wav
+*.ogg
+*.opus
+*.mp3
+*.transcript.txt

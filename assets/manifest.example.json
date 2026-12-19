@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "sample_rate": 48000,
+  "channels": 1,
+  "normalization": "EBU R128 linear 2-pass loudnorm (I=-16 LUFS, TP=-2.0 dBTP, LRA=18)",
+  "sfx": [
+    {
+      "name": "ptt_open_01",
+      "kind": "ptt_open",
+      "path": "sfx/ptt_open_01.flac",
+      "duration_s": 0.08
+    },
+    {
+      "name": "squelch_tail_01",
+      "kind": "squelch_tail",
+      "path": "sfx/squelch_tail_01.flac",
+      "duration_s": 0.14
+    },
+    {
+      "name": "static_burst_01",
+      "kind": "static_burst",
+      "path": "sfx/static_burst_01.flac",
+      "duration_s": 0.25
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "demo_01_recon_checkin",
+      "source_video": "custom_pack",
+      "category": "recon_salute",
+      "phase": "1_screening",
+      "primary_callsigns": ["Overlord", "Scout 1-1"],
+      "turns": [
+        {
+          "turn_index": 0,
+          "clip_path": "clips/demo_01_recon_checkin_t00.flac",
+          "duration_s": 3.2,
+          "speaker_callsign": "Scout 1-1",
+          "transcript": "Overlord, Scout 1-1, in position on Ridge Alpha, scanning north, over.",
+          "allow_interleave_after": false,
+          "min_gap_ms": 450,
+          "max_gap_ms": 950
+        },
+        {
+          "turn_index": 1,
+          "clip_path": "clips/demo_01_recon_checkin_t01.flac",
+          "duration_s": 2.4,
+          "speaker_callsign": "Overlord",
+          "transcript": "Scout 1-1, Overlord copies all, maintain watch and report every 10 mikes, out.",
+          "allow_interleave_after": false,
+          "min_gap_ms": 600,
+          "max_gap_ms": 1400
+        }
+      ]
+    },
+    {
+      "id": "demo_02_arty_fire_mission",
+      "source_video": "custom_pack",
+      "category": "artillery_fire_mission",
+      "phase": "3_heavy_support",
+      "primary_callsigns": ["Anvil", "Ranger 2-1"],
+      "turns": [
+        {
+          "turn_index": 0,
+          "clip_path": "clips/demo_02_arty_fire_mission_t00.flac",
+          "duration_s": 4.1,
+          "speaker_callsign": "Ranger 2-1",
+          "transcript": "Anvil, Ranger 2-1, fire mission, grid Alpha Bravo 1-2-3-4-5-6, request splash, over.",
+          "allow_interleave_after": false,
+          "min_gap_ms": 450,
+          "max_gap_ms": 950
+        },
+        {
+          "turn_index": 1,
+          "clip_path": "clips/demo_02_arty_fire_mission_t01.flac",
+          "duration_s": 3.5,
+          "speaker_callsign": "Anvil",
+          "transcript": "Ranger 2-1, Anvil copies all, three rounds HE in effect, shot, over.",
+          "allow_interleave_after": true,
+          "min_gap_ms": 1600,
+          "max_gap_ms": 3200
+        },
+        {
+          "turn_index": 2,
+          "clip_path": "clips/demo_02_arty_fire_mission_t02.flac",
+          "duration_s": 2.2,
+          "speaker_callsign": "Ranger 2-1",
+          "transcript": "Splash, good effect on target, end of mission, out.",
+          "allow_interleave_after": false,
+          "min_gap_ms": 700,
+          "max_gap_ms": 1500
+        }
+      ]
+    }
+  ]
+}

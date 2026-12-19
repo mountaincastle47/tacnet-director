@@ -1,0 +1,53 @@
+name: Release Portable Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package portable release archive
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME } else { "v0.0.0-dev" }
+          $stage = "dist\stage"
+          New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
+          Copy-Item "target\release\tacnet-director.exe" "$stage\"
+          Copy-Item "README.md", "LICENSE" "$stage\"
+          Copy-Item "assets\manifest.example.json" "$stage\assets\"
+
+          $zipName = "tacnet-director-$tag-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\$zipName" -Force
+
+          $hash = (Get-FileHash "dist\$zipName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content -Encoding ascii "dist\SHA256SUMS.txt"
+
+      - name: Upload GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/tacnet-director-*-x86_64-pc-windows-msvc.zip
+            dist/SHA256SUMS.txt
