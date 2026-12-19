@@ -462,7 +462,8 @@ impl TacnetApp {
                                     } else {
                                         "LIM -1.5 dBFS OK".to_string()
                                     };
-                                    ui.label(RichText::new(txt).monospace().size(10.5).color(led_fg));
+                                    ui.label(RichText::new(txt).monospace().size(10.5).color(led_fg))
+                                        .on_hover_text("Hearing-safe 5 ms lookahead brickwall peak limiter capped at -1.5 dBFS.");
                                 });
                         });
                         ui.add_space(4.0);
@@ -521,22 +522,38 @@ impl TacnetApp {
                     let paused = snap.map(|s| s.paused).unwrap_or(false);
                     ui.horizontal_wrapped(|ui| {
                         let play_label = if paused { "▶ Resume [Space]" } else { "⏸ Pause [Space]" };
-                        if ui.button(RichText::new(play_label).strong()).clicked() {
+                        if ui
+                            .button(RichText::new(play_label).strong())
+                            .on_hover_text("Pause or resume live radio and ambience audio output (Hotkey: Space).")
+                            .clicked()
+                        {
                             if let Some(sess) = &self.session {
                                 sess.controls.toggle_pause();
                             }
                         }
-                        if ui.button("⏭ Skip [N]").clicked() {
+                        if ui
+                            .button("⏭ Skip [N]")
+                            .on_hover_text("Smoothly fade out and skip the currently playing radio clip, advancing to the next transmission (Hotkey: N).")
+                            .clicked()
+                        {
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::SkipClip);
                             }
                         }
-                        if ui.button("⬆ Escalate [E]").clicked() {
+                        if ui
+                            .button("⬆ Escalate [E]")
+                            .on_hover_text("Advance immediately to the next battle phase (1 -> 5), escalating net intensity and chatter type (Hotkey: E).")
+                            .clicked()
+                        {
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::EscalatePhase);
                             }
                         }
-                        if ui.button("📡 Freq Hop [F]").clicked() {
+                        if ui
+                            .button("📡 Freq Hop [F]")
+                            .on_hover_text("Trigger a SINCGARS frequency-hop static sweep and cycle cleanly into a new tactical sector at Phase 1 (Hotkey: F).")
+                            .clicked()
+                        {
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::TriggerFreqHop);
                             }
@@ -567,11 +584,17 @@ impl TacnetApp {
                                         self.save_config();
                                     }
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text("Jump immediately to a specific battle phase (1-5) and save it as the startup phase.");
 
                         ui.add_space(8.0);
                         let mut eas = self.config.eas_enabled;
-                        if ui.checkbox(&mut eas, "EAS Alert Tone (-6 dB)").changed() {
+                        if ui
+                            .checkbox(&mut eas, "EAS Alert Tone (-6 dB)")
+                            .on_hover_text("Enable or skip Emergency Alert System klaxon broadcasts (attenuated by -6 dB when enabled).")
+                            .changed()
+                        {
                             self.config.eas_enabled = eas;
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::SetEasEnabled(eas));
@@ -591,6 +614,7 @@ impl TacnetApp {
                                     .show_value(false)
                                     .step_by(1.0),
                             )
+                            .on_hover_text("Adjust master radio voice and RF noise volume (0%-150%).")
                             .changed()
                         {
                             self.config.radio_vol = rv_pct / 100.0;
@@ -617,9 +641,14 @@ impl TacnetApp {
                                     .show_value(false)
                                     .step_by(1.0),
                             )
+                            .on_hover_text("Adjust the continuous band-limited SINCGARS receiver hiss floor (-60 to -25 dBFS).")
                             .changed();
                         let mut muted = self.config.rf_noise_muted;
-                        if ui.checkbox(&mut muted, "Mute").changed() {
+                        if ui
+                            .checkbox(&mut muted, "Mute")
+                            .on_hover_text("Mute the continuous RF receiver background hiss without affecting voice transmissions.")
+                            .changed()
+                        {
                             changed = true;
                         }
                         if changed {
@@ -663,7 +692,11 @@ impl TacnetApp {
                             )
                             .fill(btn_color)
                             .min_size(Vec2::new(108.0, 24.0));
-                            if ui.add(btn).clicked() {
+                            if ui
+                                .add(btn)
+                                .on_hover_text("Toggle the background ambience loop ON or OFF with a smooth, click-free 30 ms fade (Hotkey: B).")
+                                .clicked()
+                            {
                                 self.toggle_bed();
                             }
                         });
@@ -694,12 +727,18 @@ impl TacnetApp {
                                         newly_picked = Some(Some(opt.stored_path.clone()));
                                     }
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text("Select a seamless ambience loop detected in assets/beds/ or switch to Radio Only.");
                         if let Some(pick) = newly_picked {
                             self.apply_bed_selection(pick);
                         }
 
-                        if ui.button("Browse...").clicked() {
+                        if ui
+                            .button("Browse...")
+                            .on_hover_text("Browse for any external .opus, .ogg, .flac, .wav, or .mp3 seamless loop and hot-swap it live without restarting playback.")
+                            .clicked()
+                        {
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Audio Loops", &["opus", "ogg", "flac", "wav", "mp3"])
                                 .pick_file()
@@ -715,7 +754,7 @@ impl TacnetApp {
 
                         if ui
                             .button("↻")
-                            .on_hover_text("Rescan assets/beds/")
+                            .on_hover_text("Rescan assets/beds/ to refresh the list of available ambience loop files.")
                             .clicked()
                         {
                             self.beds = scan_beds_dir(&self.base_dir, &self.assets_dir);
@@ -732,6 +771,7 @@ impl TacnetApp {
                                     .show_value(false)
                                     .step_by(1.0),
                             )
+                            .on_hover_text("Adjust the background ambience bed volume independently of the radio net (0%-100%).")
                             .changed()
                         {
                             self.config.bed_vol = bv_pct / 100.0;
@@ -871,12 +911,17 @@ impl TacnetApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Clear").clicked() {
+                        if ui
+                            .button("Clear")
+                            .on_hover_text("Clear all displayed entries from the live comms transcript log.")
+                            .clicked()
+                        {
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::ClearHistory);
                             }
                         }
-                        ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+                        ui.checkbox(&mut self.auto_scroll, "Auto-scroll")
+                            .on_hover_text("Automatically keep the comms log scrolled to the newest incoming transmission.");
                     });
                 });
 
@@ -965,7 +1010,11 @@ impl TacnetApp {
                                 egui::TextEdit::singleline(&mut self.export_seed_text)
                                     .desired_width(180.0),
                             );
-                            if ui.button("Randomize").clicked() {
+                            if ui
+                                .button("Randomize")
+                                .on_hover_text("Generate a new random 64-bit PRNG seed so the exported session has a fresh randomized sequence.")
+                                .clicked()
+                            {
                                 let mut rng = rand::rng();
                                 self.export_seed_text = rng.random::<u64>().to_string();
                             }
@@ -988,7 +1037,9 @@ impl TacnetApp {
                                         p.display_name(),
                                     );
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text("Choose which battle phase (1-5) the offline exported session begins in.");
                         ui.end_row();
 
                         ui.label("Output Format:");
@@ -997,12 +1048,14 @@ impl TacnetApp {
                                 &mut self.export_format,
                                 ExportFormat::Flac,
                                 "FLAC (Pure Rust, lossless)",
-                            );
+                            )
+                            .on_hover_text("Export lossless 48 kHz 16-bit stereo FLAC natively in pure Rust with zero external dependencies.");
                             ui.radio_value(
                                 &mut self.export_format,
                                 ExportFormat::Opus,
                                 "Opus 128k (mobile, via ffmpeg)",
-                            );
+                            )
+                            .on_hover_text("Export compact 128 kbps VBR Opus audio ideal for mobile playback (requires ffmpeg in PATH).");
                         });
                         ui.end_row();
 
@@ -1016,8 +1069,10 @@ impl TacnetApp {
                                     &mut self.export_include_bed,
                                     format!("Include Ambience Bed ({})", bed_lbl),
                                 ),
-                            );
-                            ui.checkbox(&mut self.export_eas_enabled, "Include EAS Alert Tone");
+                            )
+                            .on_hover_text("Mix the currently selected seamless ambience loop underneath the exported radio session.");
+                            ui.checkbox(&mut self.export_eas_enabled, "Include EAS Alert Tone")
+                                .on_hover_text("Include or skip Emergency Alert System klaxon broadcasts in the exported session.");
                         });
                         ui.end_row();
 
@@ -1030,7 +1085,11 @@ impl TacnetApp {
                             {
                                 self.export_out_path = PathBuf::from(path_str);
                             }
-                            if ui.button("Save As...").clicked() {
+                            if ui
+                                .button("Save As...")
+                                .on_hover_text("Choose the output folder and filename for the exported audio (a matching .transcript.txt is also created).")
+                                .clicked()
+                            {
                                 let (label, ext) = match self.export_format {
                                     ExportFormat::Flac => ("FLAC Audio", "flac"),
                                     ExportFormat::Opus => ("Opus Audio", "opus"),
@@ -1061,13 +1120,18 @@ impl TacnetApp {
                                 .fill(Color32::from_rgb(36, 128, 78))
                                 .min_size(Vec2::new(150.0, 30.0)),
                         )
+                        .on_hover_text("Render the configured session faster-than-realtime on a background thread using the exact live DSP and -1.5 dBFS limiter.")
                         .clicked()
                     {
                         self.start_background_export();
                     }
 
                     if self.export_job.running {
-                        if ui.button("Cancel").clicked() {
+                        if ui
+                            .button("Cancel")
+                            .on_hover_text("Abort the currently running offline export job.")
+                            .clicked()
+                        {
                             self.export_job.cancel_flag.store(true, Ordering::Relaxed);
                         }
                         let pm = self.export_job.progress_permille.load(Ordering::Relaxed);
@@ -1131,8 +1195,10 @@ impl eframe::App for TacnetApp {
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, ActiveTab::LiveNet, "📻 LIVE NET");
-                ui.selectable_value(&mut self.tab, ActiveTab::OfflineExport, "💾 OFFLINE EXPORT");
+                ui.selectable_value(&mut self.tab, ActiveTab::LiveNet, "📻 LIVE NET")
+                    .on_hover_text("Switch to the live real-time tactical radio net player, mixer, and scrolling comms log.");
+                ui.selectable_value(&mut self.tab, ActiveTab::OfflineExport, "💾 OFFLINE EXPORT")
+                    .on_hover_text("Switch to the faster-than-realtime offline renderer to export standalone FLAC or Opus audio sessions.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("Config: {}", CONFIG_FILENAME))
