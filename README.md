@@ -13,7 +13,7 @@ A standalone, 100% pure-Rust tactical radio net simulator, real-time DSP mixer, 
   - Enforces normalized **root-family callsign collision blocking** across `primary_callsigns` and per-turn `speaker_callsign` (while exempting HQ/TOC callsigns `overlord` and `goliath`).
   - Uses a 75% per-phase LRU cooldown queue and seedable `ChaCha8Rng` so sessions never repeat back-to-back and are reproducible on demand.
 - **Lock-Free Real-Time Audio & DSP Engine:**
-  - Direct Windows WASAPI output via `cpal 0.18` fed by a lock-free SPSC `ringbuf 0.5.2` (zero heap allocations, zero mutex locks, and zero I/O inside the audio callback).
+  - Direct Windows WASAPI output via `cpal 0.18` fed by a lock-free SPSC `ringbuf 0.5.2` (zero heap allocations, zero mutex locks, and zero I/O inside the audio callback), with a live **searchable Output Device Selector** (supports large 25+ device virtual/hardware setups, multi-channel endpoints, instant hot-switching, and persistent endpoint ID + name fallback across restarts).
   - Automatic 4-point Catmull-Rom cubic resampling from internal `48 kHz` DSP to any WASAPI mixer sample rate (`44.1 kHz`, `48 kHz`, `96 kHz`, `192 kHz`) plus clean mono/stereo/multi-channel routing.
   - Continuous band-limited pink/white RF receiver noise floor (`-60` to `-25 dBFS` + mute), per-exchange subtle biquad RF bandpass tilt (`260–3550 Hz`), `-6 dB` EAS alert tone attenuation (with live on/off toggle), authentic PTT/squelch SFX insertion, and a `5 ms` lookahead hearing-safe master brickwall peak limiter at `-1.5 dBFS`.
 - **Click-Free Ambience Bed Mixer:**
@@ -86,6 +86,7 @@ Double-click `tacnet-director.exe` (or run `cargo run --release`).
 | `--bed-vol <F32>` | Ambience bed volume multiplier (`0.0..1.0`) |
 | `--rf-noise-db <F32>` | RF receiver noise floor in dBFS (`-60.0..-25.0`, default `-42.0`) |
 | `--no-eas` | Skip `EAS BROADCAST` alert turns |
+| `--device <NAME_OR_ID>` | Preferred Windows audio output device name or endpoint ID |
 | `--export-minutes <F64>` | Run faster-than-realtime headless export for N minutes |
 | `--out <FILE>` | Output file path (`.flac`, `.wav`, or `.opus`) |
 | `--also-opus` | Also transcode exported audio to 128 kbps `.opus` via `ffmpeg` |

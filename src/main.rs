@@ -86,6 +86,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_eas: bool,
 
+    /// Preferred audio output device name or endpoint ID (overrides saved config)
+    #[arg(long)]
+    device: Option<String>,
+
     /// Headless offline export mode: render N minutes faster-than-realtime
     #[arg(long)]
     export_minutes: Option<f64>,
@@ -138,6 +142,10 @@ fn main() -> Result<()> {
         if !cli.no_bed {
             cfg.bed_enabled = true;
         }
+    }
+    if let Some(dev_cli) = &cli.device {
+        cfg.output_device_id = None;
+        cfg.output_device_name = Some(dev_cli.clone());
     }
     cfg = cfg.sanitized();
 

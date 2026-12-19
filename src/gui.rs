@@ -1,4 +1,7 @@
-use crate::audio::{ControlCommand, HudState, LiveAudioConfig, LiveSession};
+use crate::audio::{
+    ControlCommand, HudState, LiveAudioConfig, LiveSession, OutputDeviceInfo,
+    enumerate_output_devices,
+};
 use crate::config::{
     BedOption, CONFIG_FILENAME, TacnetConfig, format_bed_label, resolve_bed_path, scan_beds_dir,
     to_portable_path,
@@ -104,6 +107,10 @@ struct TacnetApp {
     config_path: PathBuf,
     config: TacnetConfig,
     beds: Vec<BedOption>,
+    output_devices: Vec<OutputDeviceInfo>,
+    device_picker_open: bool,
+    device_search: String,
+    device_switch_error: Option<String>,
     manifest: Option<Manifest>,
     startup_error: Option<String>,
     session: Option<LiveSession>,
@@ -126,6 +133,7 @@ impl TacnetApp {
     fn new(args: GuiLaunchArgs) -> Self {
         let mut config = args.config.sanitized();
         let beds = scan_beds_dir(&args.base_dir, &args.assets_dir);
+        let output_devices = enumerate_output_devices();
 
         // If no bed was configured yet and `assets/beds/` has a loop, auto-select the first one
         if config.selected_bed.is_none() {
@@ -151,6 +159,8 @@ impl TacnetApp {
                         start_phase,
                         no_eas: !config.eas_enabled,
                     },
+                    output_device_id: config.output_device_id.clone(),
+                    output_device_name: config.output_device_name.clone(),
                     bed_path: resolved_bed,
                     bed_enabled: config.bed_enabled,
                     radio_vol: config.radio_vol,
@@ -178,6 +188,10 @@ impl TacnetApp {
             config_path: args.config_path,
             config,
             beds,
+            output_devices,
+            device_picker_open: false,
+            device_search: String::new(),
+            device_switch_error: None,
             manifest: manifest_opt,
             startup_error,
             session: session_opt,
@@ -227,6 +241,46 @@ impl TacnetApp {
             sess.controls.set_bed_enabled(self.config.bed_enabled);
         }
         self.save_config();
+    }
+
+    fn refresh_output_devices(&mut self, try_reconnect_saved: bool) {
+        self.output_devices = enumerate_output_devices();
+        if try_reconnect_saved
+            && (self.config.output_device_id.is_some() || self.config.output_device_name.is_some())
+        {
+            if let Some(sess) = &mut self.session {
+                let id = self.config.output_device_id.clone();
+                let name = self.config.output_device_name.clone();
+                match sess.switch_output_device(id.as_deref(), name.as_deref()) {
+                    Ok(_) => self.device_switch_error = None,
+                    Err(e) => self.device_switch_error = Some(format!("{:#}", e)),
+                }
+            }
+        }
+    }
+
+    fn select_output_device(&mut self, dev: Option<OutputDeviceInfo>) {
+        let (new_id, new_name) = match dev {
+            Some(d) => (Some(d.id), Some(d.name)),
+            None => (None, None),
+        };
+        if let Some(sess) = &mut self.session {
+            match sess.switch_output_device(new_id.as_deref(), new_name.as_deref()) {
+                Ok(_) => {
+                    self.config.output_device_id = new_id;
+                    self.config.output_device_name = new_name;
+                    self.device_switch_error = None;
+                    self.save_config();
+                }
+                Err(e) => {
+                    self.device_switch_error = Some(format!("Failed to switch output: {:#}", e));
+                }
+            }
+        } else {
+            self.config.output_device_id = new_id;
+            self.config.output_device_name = new_name;
+            self.save_config();
+        }
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
@@ -414,23 +468,89 @@ impl TacnetApp {
                     });
 
                     if let Some(st) = snap {
-                        ui.add_space(3.0);
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "OUT: {} @ {} Hz ({}ch)",
-                                    st.device_name, st.device_sr, st.device_channels
-                                ))
-                                .size(11.0)
-                                .color(Color32::from_rgb(122, 142, 158)),
+                            let mode_prefix = if self.config.output_device_id.is_none()
+                                && self.config.output_device_name.is_none()
+                            {
+                                "Default: "
+                            } else {
+                                ""
+                            };
+                            let out_label = format!(
+                                "🔊 {}{} ({} Hz · {}ch) ▾",
+                                mode_prefix,
+                                truncate_chars(&st.device_name, 38),
+                                st.device_sr,
+                                st.device_channels
                             );
-                            ui.add_space(10.0);
+                            if ui
+                                .button(
+                                    RichText::new(out_label)
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(176, 214, 236)),
+                                )
+                                .on_hover_text(
+                                    "Select a Windows audio output device (searchable list for large setups). Your choice is saved automatically and remembered across restarts.",
+                                )
+                                .clicked()
+                            {
+                                self.device_picker_open = !self.device_picker_open;
+                                if self.device_picker_open {
+                                    self.output_devices = enumerate_output_devices();
+                                }
+                            }
+
+                            if ui
+                                .button("↻")
+                                .on_hover_text(
+                                    "Rescan Windows playback devices (e.g. after powering on a wireless headset) and reconnect your saved output device if available.",
+                                )
+                                .clicked()
+                            {
+                                self.refresh_output_devices(true);
+                            }
+
+                            ui.add_space(6.0);
                             let bar = egui::ProgressBar::new(st.phase_progress as f32)
-                                .desired_width(140.0)
+                                .desired_width(130.0)
                                 .desired_height(10.0)
                                 .text(format!("Arc {:.0}%", st.phase_progress * 100.0));
                             ui.add(bar);
                         });
+
+                        if let Some(notice) = &st.device_notice {
+                            ui.label(
+                                RichText::new(format!("⚠ {}", notice))
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(240, 192, 86)),
+                            );
+                        }
+                    } else {
+                        ui.add_space(4.0);
+                        let saved_lbl = self
+                            .config
+                            .output_device_name
+                            .as_deref()
+                            .unwrap_or("System Default");
+                        if ui
+                            .button(format!("🔊 Output: {} ▾", truncate_chars(saved_lbl, 38)))
+                            .on_hover_text("Select and save your preferred Windows audio output device.")
+                            .clicked()
+                        {
+                            self.device_picker_open = !self.device_picker_open;
+                            if self.device_picker_open {
+                                self.output_devices = enumerate_output_devices();
+                            }
+                        }
+                    }
+
+                    if let Some(err) = &self.device_switch_error {
+                        ui.label(
+                            RichText::new(err)
+                                .size(10.5)
+                                .color(Color32::from_rgb(245, 110, 100)),
+                        );
                     }
                 });
 
@@ -474,6 +594,197 @@ impl TacnetApp {
                 });
             });
         });
+    }
+
+    fn draw_device_picker_window(&mut self, ctx: &egui::Context, snap: Option<&HudState>) {
+        if !self.device_picker_open {
+            return;
+        }
+        let mut open = self.device_picker_open;
+        let mut chosen_action: Option<Option<OutputDeviceInfo>> = None;
+        let mut do_refresh = false;
+
+        let active_id = snap.map(|s| s.device_id.as_str()).unwrap_or("");
+        let using_system_default =
+            self.config.output_device_id.is_none() && self.config.output_device_name.is_none();
+
+        egui::Window::new("Select Audio Output Device")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .default_height(430.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.device_search)
+                            .hint_text("Type to filter (e.g. Sonar, Cable, Voicemeeter, Headset...)")
+                            .desired_width(320.0),
+                    );
+                    if ui
+                        .button("✕")
+                        .on_hover_text("Clear the output device search filter.")
+                        .clicked()
+                    {
+                        self.device_search.clear();
+                    }
+                    if ui
+                        .button("↻ Refresh")
+                        .on_hover_text("Rescan Windows playback devices to detect newly connected or powered-on hardware.")
+                        .clicked()
+                    {
+                        do_refresh = true;
+                    }
+                });
+
+                let needle = self.device_search.trim().to_ascii_lowercase();
+                let filtered: Vec<&OutputDeviceInfo> = self
+                    .output_devices
+                    .iter()
+                    .filter(|d| {
+                        needle.is_empty() || d.name.to_ascii_lowercase().contains(&needle)
+                    })
+                    .collect();
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Showing {} of {} playback devices  •  Saved automatically to {}",
+                            filtered.len(),
+                            self.output_devices.len(),
+                            CONFIG_FILENAME
+                        ))
+                        .size(11.0)
+                        .color(Color32::from_rgb(132, 152, 168)),
+                    );
+                });
+                ui.separator();
+
+                // Pinned System Default option
+                let sys_bg = if using_system_default {
+                    Color32::from_rgb(24, 54, 38)
+                } else {
+                    Color32::from_rgb(22, 28, 35)
+                };
+                let sys_btn = egui::Button::new(
+                    RichText::new(if using_system_default {
+                        "✓ System Default (Follow Windows Default Output)"
+                    } else {
+                        "  System Default (Follow Windows Default Output)"
+                    })
+                    .strong()
+                    .color(if using_system_default {
+                        Color32::from_rgb(112, 238, 158)
+                    } else {
+                        Color32::from_rgb(215, 224, 232)
+                    }),
+                )
+                .fill(sys_bg)
+                .min_size(Vec2::new(ui.available_width(), 28.0));
+                if ui
+                    .add(sys_btn)
+                    .on_hover_text("Always route audio to whatever playback device is currently set as Default in Windows.")
+                    .clicked()
+                {
+                    chosen_action = Some(None);
+                }
+
+                ui.add_space(6.0);
+
+                // Scrollable device list (handles 25+ virtual/hardware endpoints smoothly)
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(ui.available_height().max(180.0))
+                    .show(ui, |ui| {
+                        for dev in filtered {
+                            let is_saved_selected = !using_system_default
+                                && (self.config.output_device_id.as_deref()
+                                    == Some(dev.id.as_str())
+                                    || (!active_id.is_empty() && active_id == dev.id));
+                            let is_live_active = !active_id.is_empty() && active_id == dev.id;
+
+                            let fill = if is_saved_selected {
+                                Color32::from_rgb(22, 52, 38)
+                            } else if is_live_active {
+                                Color32::from_rgb(26, 38, 48)
+                            } else {
+                                Color32::from_rgb(18, 24, 30)
+                            };
+                            let stroke = if is_saved_selected {
+                                Stroke::new(1.0, Color32::from_rgb(76, 198, 126))
+                            } else {
+                                Stroke::new(1.0, Color32::from_rgb(36, 48, 60))
+                            };
+
+                            let resp = Frame::new()
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let prefix = if is_saved_selected { "✓ " } else { "" };
+                                        let name_col = if is_saved_selected {
+                                            Color32::from_rgb(112, 238, 158)
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("{}{}", prefix, dev.name))
+                                                .strong()
+                                                .size(12.0)
+                                                .color(name_col),
+                                        );
+                                        if dev.is_default {
+                                            ui.label(
+                                                RichText::new("[WIN DEFAULT]")
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(Color32::from_rgb(120, 195, 235)),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{:.1} kHz · {}ch",
+                                                        dev.sample_rate as f32 / 1000.0,
+                                                        dev.channels
+                                                    ))
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(136, 154, 170)),
+                                                );
+                                            },
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_text(format!(
+                                    "Switch live audio output to '{}' and save it persistently across restarts.",
+                                    dev.name
+                                ));
+
+                            if resp.clicked() {
+                                chosen_action = Some(Some(dev.clone()));
+                            }
+                            ui.add_space(3.0);
+                        }
+                    });
+            });
+
+        self.device_picker_open = open;
+        if do_refresh {
+            self.refresh_output_devices(false);
+        }
+        if let Some(pick) = chosen_action {
+            self.select_output_device(pick);
+            self.device_picker_open = false;
+        }
     }
 
     fn draw_live_tab(&mut self, ui: &mut egui::Ui, snap: Option<&HudState>) {
@@ -1214,6 +1525,8 @@ impl eframe::App for TacnetApp {
                 ActiveTab::OfflineExport => self.draw_export_tab(ui),
             }
         });
+
+        self.draw_device_picker_window(ctx, snap.as_ref());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1264,4 +1577,15 @@ fn fmt_hhmmss(seconds: f64) -> String {
     let m = (total % 3600) / 60;
     let s = total % 60;
     format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else if max_chars <= 3 {
+        ".".repeat(max_chars)
+    } else {
+        let cut: String = s.chars().take(max_chars - 3).collect();
+        format!("{}...", cut)
+    }
 }

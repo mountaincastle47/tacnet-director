@@ -19,6 +19,10 @@ pub struct TacnetConfig {
     pub eas_enabled: bool,
     pub start_phase: u8,
     pub arc_minutes: f64,
+    /// Stable WASAPI/CPAL output device ID (None = System Default).
+    pub output_device_id: Option<String>,
+    /// Human-readable output device name fallback if OS re-enumerates endpoint IDs.
+    pub output_device_name: Option<String>,
 }
 
 impl Default for TacnetConfig {
@@ -33,6 +37,8 @@ impl Default for TacnetConfig {
             eas_enabled: true,
             start_phase: 1,
             arc_minutes: 25.0,
+            output_device_id: None,
+            output_device_name: None,
         }
     }
 }
@@ -222,6 +228,8 @@ mod tests {
             eas_enabled: false,
             start_phase: 3,
             arc_minutes: 30.0,
+            output_device_id: Some("wasapi:{0.0.0.00000000}.{test-guid}".to_string()),
+            output_device_name: Some("Virtual Audio Output".to_string()),
         };
         let cfg_path = tmp.join(CONFIG_FILENAME);
         cfg.save_to(&cfg_path).unwrap();

@@ -6,7 +6,7 @@ use crate::dsp::{
 use crate::manifest::{BattlePhase, ExchangeCategory, Manifest};
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, OutputCallbackInfo, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{FromSample, I24, OutputCallbackInfo, SampleFormat, SizedSample, Stream, StreamConfig};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use ringbuf::HeapRb;
@@ -31,6 +31,155 @@ pub struct TranscriptLine {
     pub is_system: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Enumerate all available playback devices on the host, placing the system default first
+/// and sorting remaining devices alphabetically for easy navigation with large device lists.
+pub fn enumerate_output_devices() -> Vec<OutputDeviceInfo> {
+    let host = cpal::default_host();
+    let default_id = host
+        .default_output_device()
+        .and_then(|d| d.id().ok())
+        .map(|id| id.to_string());
+
+    let mut list = Vec::new();
+    let Ok(devices) = host.output_devices() else {
+        return list;
+    };
+
+    for dev in devices {
+        let Ok(cfg) = dev.default_output_config() else {
+            continue;
+        };
+        let id = dev
+            .id()
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        let name = dev
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "Unknown Output".to_string());
+        let is_default = default_id.as_deref() == Some(id.as_str()) && !id.is_empty();
+        list.push(OutputDeviceInfo {
+            id,
+            name,
+            is_default,
+            sample_rate: cfg.sample_rate(),
+            channels: cfg.channels(),
+        });
+    }
+
+    list.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    list
+}
+
+fn resolve_output_device(
+    preferred_id: Option<&str>,
+    preferred_name: Option<&str>,
+) -> Result<(cpal::Device, OutputDeviceInfo, Option<String>)> {
+    let host = cpal::default_host();
+    let default_dev = host.default_output_device();
+    let default_id = default_dev
+        .as_ref()
+        .and_then(|d| d.id().ok())
+        .map(|i| i.to_string());
+
+    let describe = |dev: &cpal::Device| -> Result<OutputDeviceInfo> {
+        let cfg = dev
+            .default_output_config()
+            .context("Failed to query output device config")?;
+        let id = dev.id().map(|i| i.to_string()).unwrap_or_default();
+        let name = dev
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "Default Output".to_string());
+        let is_default = default_id.as_deref() == Some(id.as_str()) && !id.is_empty();
+        Ok(OutputDeviceInfo {
+            id,
+            name,
+            is_default,
+            sample_rate: cfg.sample_rate(),
+            channels: cfg.channels(),
+        })
+    };
+
+    let want_specific = preferred_id.is_some() || preferred_name.is_some();
+    if want_specific {
+        if let Ok(devices) = host.output_devices() {
+            let mut all_devs: Vec<(cpal::Device, String, String)> = Vec::new();
+            for dev in devices {
+                let id = dev.id().map(|i| i.to_string()).unwrap_or_default();
+                let name = dev
+                    .description()
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_default();
+                all_devs.push((dev, id, name));
+            }
+
+            // 1) Exact stable endpoint ID match
+            if let Some(pid) = preferred_id {
+                if let Some(pos) = all_devs.iter().position(|(_, id, _)| id == pid) {
+                    let (dev, _, _) = all_devs.swap_remove(pos);
+                    if let Ok(info) = describe(&dev) {
+                        return Ok((dev, info, None));
+                    }
+                }
+            }
+
+            // 2) Exact device name match (handles USB dongle re-enumeration)
+            if let Some(pname) = preferred_name {
+                if let Some(pos) = all_devs
+                    .iter()
+                    .position(|(_, _, name)| name.eq_ignore_ascii_case(pname))
+                {
+                    let (dev, _, _) = all_devs.swap_remove(pos);
+                    if let Ok(info) = describe(&dev) {
+                        return Ok((dev, info, None));
+                    }
+                }
+                // 3) Case-insensitive substring fallback (handy for --device CLI flag)
+                let needle = pname.to_ascii_lowercase();
+                if let Some(pos) = all_devs
+                    .iter()
+                    .position(|(_, _, name)| name.to_ascii_lowercase().contains(&needle))
+                {
+                    let (dev, _, _) = all_devs.swap_remove(pos);
+                    if let Ok(info) = describe(&dev) {
+                        return Ok((dev, info, None));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to System Default (without clobbering user's saved device preference)
+    let dev = default_dev.ok_or_else(|| anyhow!("No default WASAPI audio output device found"))?;
+    let info = describe(&dev)?;
+    let fallback_notice = if want_specific {
+        let missing = preferred_name
+            .or(preferred_id)
+            .unwrap_or("saved device");
+        Some(format!(
+            "Saved device '{}' is currently offline — using System Default",
+            missing
+        ))
+    } else {
+        None
+    };
+    Ok((dev, info, fallback_notice))
+}
+
 #[derive(Debug, Clone)]
 pub struct HudState {
     pub sector: u32,
@@ -46,9 +195,11 @@ pub struct HudState {
     pub rf_noise_db: f32,
     pub rf_noise_muted: bool,
     pub eas_enabled: bool,
+    pub device_id: String,
     pub device_name: String,
     pub device_sr: u32,
     pub device_channels: u16,
+    pub device_notice: Option<String>,
     pub peak_l_dbfs: f32,
     pub peak_r_dbfs: f32,
     pub limiter_gr_db: f32,
@@ -61,7 +212,6 @@ pub struct HudState {
     pub history: VecDeque<TranscriptLine>,
 }
 
-#[derive(Debug, Clone)]
 pub enum ControlCommand {
     SkipClip,
     EscalatePhase,
@@ -70,6 +220,14 @@ pub enum ControlCommand {
     SetEasEnabled(bool),
     SetRfNoise { db: f32, muted: bool },
     SwapBed(Option<PathBuf>),
+    SwitchOutputSink {
+        prod: ringbuf::HeapProd<f32>,
+        device_id: String,
+        device_name: String,
+        device_sr: u32,
+        device_channels: u16,
+        device_notice: Option<String>,
+    },
     ClearHistory,
 }
 
@@ -187,6 +345,8 @@ pub fn assemble_transmission_buffer(
 
 pub struct LiveAudioConfig {
     pub director_cfg: DirectorConfig,
+    pub output_device_id: Option<String>,
+    pub output_device_name: Option<String>,
     pub bed_path: Option<PathBuf>,
     pub bed_enabled: bool,
     pub radio_vol: f32,
@@ -196,30 +356,49 @@ pub struct LiveAudioConfig {
 }
 
 pub struct LiveSession {
-    _stream: Stream,
+    stream: Stream,
     producer_handle: Option<JoinHandle<()>>,
     pub controls: Arc<LiveControls>,
     pub hud_state: Arc<Mutex<HudState>>,
 }
 
+fn open_device_stream(
+    device: &cpal::Device,
+    controls: Arc<LiveControls>,
+) -> Result<(Stream, ringbuf::HeapProd<f32>, u32, u16)> {
+    let supported = device
+        .default_output_config()
+        .context("Failed to query WASAPI output config")?;
+    let sample_format = supported.sample_format();
+    let stream_config: StreamConfig = supported.into();
+    let device_sr = stream_config.sample_rate;
+    let device_channels = stream_config.channels;
+
+    let rb_cap = ((device_sr as usize) * 2).max(16_384);
+    let rb = HeapRb::<f32>::new(rb_cap);
+    let (prod, cons) = rb.split();
+
+    let stream = match sample_format {
+        SampleFormat::F32 => build_output_stream::<f32>(device, stream_config, cons, controls)?,
+        SampleFormat::I16 => build_output_stream::<i16>(device, stream_config, cons, controls)?,
+        SampleFormat::I24 => build_output_stream::<I24>(device, stream_config, cons, controls)?,
+        SampleFormat::I32 => build_output_stream::<i32>(device, stream_config, cons, controls)?,
+        SampleFormat::U16 => build_output_stream::<u16>(device, stream_config, cons, controls)?,
+        SampleFormat::F64 => build_output_stream::<f64>(device, stream_config, cons, controls)?,
+        other => {
+            return Err(anyhow!("Unsupported WASAPI sample format: {:?}", other));
+        }
+    };
+
+    Ok((stream, prod, device_sr, device_channels))
+}
+
 impl LiveSession {
     pub fn start(manifest: Manifest, cfg: LiveAudioConfig) -> Result<Self> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("No default WASAPI audio output device found"))?;
-        let device_name = device
-            .description()
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|_| "Default Output".to_string());
-
-        let supported = device
-            .default_output_config()
-            .context("Failed to query default WASAPI output config")?;
-        let sample_format = supported.sample_format();
-        let stream_config: StreamConfig = supported.into();
-        let device_sr = stream_config.sample_rate;
-        let device_channels = stream_config.channels;
+        let (device, dev_info, device_notice) = resolve_output_device(
+            cfg.output_device_id.as_deref(),
+            cfg.output_device_name.as_deref(),
+        )?;
 
         let mut bed_error = None;
         let (bed_streamer, bed_name) = match &cfg.bed_path {
@@ -237,11 +416,10 @@ impl LiveSession {
         };
         let sfx_bank = SfxBank::load(&manifest)?;
 
-        let rb_cap = ((device_sr as usize) * 2).max(16_384);
-        let rb = HeapRb::<f32>::new(rb_cap);
-        let (mut prod, cons) = rb.split();
-
         let controls = Arc::new(LiveControls::new(cfg.radio_vol, cfg.bed_vol, cfg.bed_enabled));
+        let (stream, mut prod, mut device_sr, device_channels) =
+            open_device_stream(&device, Arc::clone(&controls))?;
+
         let hud_state = Arc::new(Mutex::new(HudState {
             sector: 1,
             phase: cfg.director_cfg.start_phase,
@@ -256,9 +434,11 @@ impl LiveSession {
             rf_noise_db: cfg.rf_noise_db,
             rf_noise_muted: cfg.rf_noise_muted,
             eas_enabled: !cfg.director_cfg.no_eas,
-            device_name,
+            device_id: dev_info.id,
+            device_name: dev_info.name,
             device_sr,
             device_channels,
+            device_notice,
             peak_l_dbfs: -60.0,
             peak_r_dbfs: -60.0,
             limiter_gr_db: 0.0,
@@ -270,24 +450,6 @@ impl LiveSession {
             current_transcript: String::new(),
             history: VecDeque::with_capacity(200),
         }));
-
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                build_output_stream::<f32>(&device, stream_config, cons, Arc::clone(&controls))?
-            }
-            SampleFormat::I16 => {
-                build_output_stream::<i16>(&device, stream_config, cons, Arc::clone(&controls))?
-            }
-            SampleFormat::I32 => {
-                build_output_stream::<i32>(&device, stream_config, cons, Arc::clone(&controls))?
-            }
-            SampleFormat::U16 => {
-                build_output_stream::<u16>(&device, stream_config, cons, Arc::clone(&controls))?
-            }
-            other => {
-                return Err(anyhow!("Unsupported WASAPI sample format: {:?}", other));
-            }
-        };
 
         let prod_controls = Arc::clone(&controls);
         let prod_hud = Arc::clone(&hud_state);
@@ -312,7 +474,7 @@ impl LiveSession {
                 let mut sfx_rng = ChaCha8Rng::seed_from_u64(seed ^ 0xA1B2_C3D4);
                 let mut resampler = StereoResampler::new(INTERNAL_SR, device_sr);
                 let mut block = Vec::with_capacity(2048);
-                let mut rendered_frames: u64 = 0;
+                let mut elapsed_s: f64 = 0.0;
                 let mut ui_frames_acc: u64 = 0;
                 let mut current_slot: Option<usize> = None;
 
@@ -362,6 +524,26 @@ impl LiveSession {
                                         }
                                     }
                                 },
+                                ControlCommand::SwitchOutputSink {
+                                    prod: new_prod,
+                                    device_id: new_id,
+                                    device_name: new_name,
+                                    device_sr: new_sr,
+                                    device_channels: new_ch,
+                                    device_notice: new_notice,
+                                } => {
+                                    prod = new_prod;
+                                    device_sr = new_sr;
+                                    resampler = StereoResampler::new(INTERNAL_SR, device_sr);
+                                    ui_frames_acc = 0;
+                                    if let Ok(mut h) = prod_hud.lock() {
+                                        h.device_id = new_id;
+                                        h.device_name = new_name;
+                                        h.device_sr = new_sr;
+                                        h.device_channels = new_ch;
+                                        h.device_notice = new_notice;
+                                    }
+                                }
                                 ControlCommand::ClearHistory => {
                                     if let Ok(mut h) = prod_hud.lock() {
                                         h.history.clear();
@@ -399,7 +581,7 @@ impl LiveSession {
 
                     if mix.is_clip_finished() {
                         let ev = director.next_event();
-                        let elapsed_now = rendered_frames as f64 / device_sr as f64;
+                        let elapsed_now = elapsed_s;
                         match ev {
                             ScheduledEvent::Transmit {
                                 sector,
@@ -518,8 +700,9 @@ impl LiveSession {
 
                     resampler.render_into(&mut block, block_frames, || mix.next_frame_48k());
                     let pushed = prod.push_slice(&block);
-                    rendered_frames += (pushed / 2) as u64;
-                    ui_frames_acc += (pushed / 2) as u64;
+                    let pushed_frames = (pushed / 2) as u64;
+                    elapsed_s += (pushed_frames as f64) / (device_sr.max(1) as f64);
+                    ui_frames_acc += pushed_frames;
 
                     if ui_frames_acc >= (device_sr as u64 / 30) {
                         ui_frames_acc = 0;
@@ -527,7 +710,7 @@ impl LiveSession {
                         let threads_snap = director.active_thread_snapshots(current_slot);
                         if let Ok(mut h) = prod_hud.lock() {
                             h.paused = false;
-                            h.elapsed_s = rendered_frames as f64 / device_sr as f64;
+                            h.elapsed_s = elapsed_s;
                             h.phase = director.phase();
                             h.phase_progress = director.phase_progress();
                             h.radio_vol = mix.radio_vol;
@@ -548,11 +731,39 @@ impl LiveSession {
         stream.play().context("Failed to start WASAPI output stream")?;
 
         Ok(Self {
-            _stream: stream,
+            stream,
             producer_handle: Some(producer_handle),
             controls,
             hud_state,
         })
+    }
+
+    /// Hot-switch the live WASAPI output device with zero loss of director/transcript state.
+    pub fn switch_output_device(
+        &mut self,
+        preferred_id: Option<&str>,
+        preferred_name: Option<&str>,
+    ) -> Result<OutputDeviceInfo> {
+        let (device, info, device_notice) = resolve_output_device(preferred_id, preferred_name)?;
+        let (new_stream, new_prod, new_sr, new_ch) =
+            open_device_stream(&device, Arc::clone(&self.controls))?;
+
+        self.controls.send(ControlCommand::SwitchOutputSink {
+            prod: new_prod,
+            device_id: info.id.clone(),
+            device_name: info.name.clone(),
+            device_sr: new_sr,
+            device_channels: new_ch,
+            device_notice,
+        });
+
+        // Give the producer thread a brief moment to prefill the new ringbuf before starting playback
+        thread::sleep(Duration::from_millis(45));
+        new_stream
+            .play()
+            .context("Failed to start playback on newly selected WASAPI device")?;
+        self.stream = new_stream;
+        Ok(info)
     }
 
     pub fn shutdown(&mut self) {
@@ -623,4 +834,27 @@ where
         )
         .context("Failed to build CPAL WASAPI output stream")?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_device_enumeration_and_offline_fallback_work() {
+        let devs = enumerate_output_devices();
+        println!("Enumerated {} Windows audio output devices", devs.len());
+        // If host has at least one output device, verify offline saved ID falls back cleanly with notice
+        if !devs.is_empty() {
+            let (_dev, info, notice) =
+                resolve_output_device(Some("wasapi:{nonexistent-offline-id}"), Some("Offline Headset"))
+                    .expect("Offline saved device should fall back cleanly to system default");
+            assert!(!info.name.is_empty());
+            assert!(
+                notice.as_deref().unwrap_or("").contains("Offline Headset"),
+                "Expected offline fallback notice, got {:?}",
+                notice
+            );
+        }
+    }
 }
