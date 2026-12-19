@@ -677,6 +677,96 @@ impl BedStreamer {
     }
 }
 
+/// Summary of an ambience bed loudness analysis used to compute an optimal radio-to-bed ratio.
+#[derive(Debug, Clone, Copy)]
+pub struct BedAnalysis {
+    pub rms_dbfs: f32,
+    pub speech_band_dbfs: f32,
+    pub peak_dbfs: f32,
+    pub analyzed_s: f32,
+    /// Recommended bed volume multiplier when Radio Volume is at 1.0 (100%).
+    pub optimal_bed_vol: f32,
+}
+
+/// Analyze up to 45 seconds of an ambience bed file to estimate integrated active RMS,
+/// speech-band (300-3400 Hz) masking energy, and an optimal bed volume relative to -16 LUFS radio speech.
+pub fn analyze_bed_loudness(path: &Path) -> Result<BedAnalysis> {
+    let mut streamer = BedStreamer::open(path)?;
+    let max_frames: usize = (INTERNAL_SR as usize) * 45;
+    let sr = INTERNAL_SR as f32;
+    let mut hp = Biquad::highpass(sr, 300.0, 0.707);
+    let mut lp = Biquad::lowpass(sr, 3400.0, 0.707);
+
+    // Measure in 50ms blocks (2400 frames) so we can gate pure digital silence
+    let block_len = 2400usize;
+    let mut active_sq_sum = 0.0_f64;
+    let mut speech_sq_sum = 0.0_f64;
+    let mut active_frames = 0usize;
+    let mut total_frames = 0usize;
+    let mut peak_lin = 0.0_f32;
+    let silence_gate_lin = db_to_lin(-55.0);
+
+    while total_frames < max_frames {
+        let mut blk_sq = 0.0_f64;
+        let mut blk_speech_sq = 0.0_f64;
+        let mut blk_n = 0usize;
+
+        for _ in 0..block_len {
+            if total_frames >= max_frames || streamer.wrap_count() >= 1 {
+                break;
+            }
+            let (l, r) = streamer.next_frame_48k();
+            let mono = 0.5 * (l + r);
+            let sb = lp.process(hp.process(mono));
+            peak_lin = peak_lin.max(l.abs()).max(r.abs());
+            blk_sq += 0.5 * ((l as f64) * (l as f64) + (r as f64) * (r as f64));
+            blk_speech_sq += (sb as f64) * (sb as f64);
+            blk_n += 1;
+            total_frames += 1;
+        }
+
+        if blk_n == 0 {
+            break;
+        }
+        let blk_rms = (blk_sq / (blk_n as f64)).sqrt() as f32;
+        if blk_rms >= silence_gate_lin {
+            active_sq_sum += blk_sq;
+            speech_sq_sum += blk_speech_sq;
+            active_frames += blk_n;
+        }
+        if streamer.wrap_count() >= 1 {
+            break;
+        }
+    }
+
+    let denom = active_frames.max(1) as f64;
+    let rms_lin = (active_sq_sum / denom).sqrt() as f32;
+    let speech_lin = (speech_sq_sum / denom).sqrt() as f32;
+    let rms_dbfs = lin_to_db(rms_lin).max(-60.0);
+    let speech_band_dbfs = lin_to_db(speech_lin).max(-60.0);
+    let peak_dbfs = lin_to_db(peak_lin).max(-60.0);
+
+    // Radio clips sit around -16.5 dBFS RMS. Place ambience bed ~12 dB underneath (-28.5 dBFS),
+    // and tuck slightly lower (-30.0 dBFS) when speech-band masking energy is dense (e.g. heavy gunfire).
+    let speech_mask_penalty = if speech_band_dbfs > rms_dbfs - 2.5 {
+        1.5_f32
+    } else {
+        0.0_f32
+    };
+    let target_bed_dbfs = -28.5 - speech_mask_penalty;
+    // Blend broadband RMS (70%) and speech-band RMS (30%) for perceptually balanced masking control
+    let effective_bed_db = rms_dbfs * 0.70 + speech_band_dbfs * 0.30;
+    let optimal_bed_vol = db_to_lin(target_bed_dbfs - effective_bed_db).clamp(0.05, 1.0);
+
+    Ok(BedAnalysis {
+        rms_dbfs,
+        speech_band_dbfs,
+        peak_dbfs,
+        analyzed_s: (total_frames as f32) / (INTERNAL_SR as f32),
+        optimal_bed_vol,
+    })
+}
+
 /// 4-point Catmull-Rom cubic Hermite resampler from internal 48 kHz stereo to
 /// arbitrary WASAPI mixer output sample rates (44.1 kHz, 48 kHz, 96 kHz, 192 kHz, etc.).
 pub struct StereoResampler {
@@ -1014,5 +1104,75 @@ mod tests {
         assert!(mix.bed.as_ref().unwrap().wrap_count() >= 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn analyze_bed_loudness_computes_lower_gain_for_louder_beds() {
+        let tmp = std::env::temp_dir().join("tacnet_bed_analyze_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let loud_wav = tmp.join("loud.wav");
+        let quiet_wav = tmp.join("quiet.wav");
+
+        let write_amp = |p: &Path, amp: f32| {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: INTERNAL_SR,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(p, spec).unwrap();
+            for i in 0..(INTERNAL_SR as usize) {
+                let s = (2.0 * PI * 800.0 * (i as f32) / (INTERNAL_SR as f32)).sin() * amp;
+                let v = (s * 32767.0).round() as i16;
+                w.write_sample(v).unwrap();
+                w.write_sample(v).unwrap();
+            }
+            w.finalize().unwrap();
+        };
+
+        write_amp(&loud_wav, 0.70); // ~ -6 dBFS RMS
+        write_amp(&quiet_wav, 0.06); // ~ -27 dBFS RMS
+
+        let a_loud = analyze_bed_loudness(&loud_wav).unwrap();
+        let a_quiet = analyze_bed_loudness(&quiet_wav).unwrap();
+
+        assert!(a_loud.rms_dbfs > a_quiet.rms_dbfs + 15.0);
+        assert!(
+            a_loud.optimal_bed_vol < a_quiet.optimal_bed_vol * 0.35,
+            "Expected much lower optimal volume for loud bed ({:.3}) vs quiet bed ({:.3})",
+            a_loud.optimal_bed_vol,
+            a_quiet.optimal_bed_vol
+        );
+        assert!((0.05..=1.0).contains(&a_loud.optimal_bed_vol));
+        assert!((0.05..=1.0).contains(&a_quiet.optimal_bed_vol));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_beds_analyze_cleanly_if_present() {
+        let beds_dir = Path::new("assets/beds");
+        let Ok(entries) = std::fs::read_dir(beds_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let a = analyze_bed_loudness(&p).unwrap();
+                assert!(a.rms_dbfs.is_finite());
+                assert!(a.speech_band_dbfs.is_finite());
+                assert!(a.peak_dbfs.is_finite());
+                assert!((0.05..=1.0).contains(&a.optimal_bed_vol));
+                println!(
+                    "Bed {}: {:.1}s | RMS {:.2} dBFS | Speech {:.2} dBFS | Peak {:.2} dBFS | Optimal {:.0}%",
+                    p.file_name().unwrap_or_default().to_string_lossy(),
+                    a.analyzed_s,
+                    a.rms_dbfs,
+                    a.speech_band_dbfs,
+                    a.peak_dbfs,
+                    a.optimal_bed_vol * 100.0
+                );
+            }
+        }
     }
 }

@@ -23,6 +23,12 @@ pub struct TacnetConfig {
     pub output_device_id: Option<String>,
     /// Human-readable output device name fallback if OS re-enumerates endpoint IDs.
     pub output_device_name: Option<String>,
+    /// Keep Ambience Bed volume locked proportionally to Radio Volume.
+    pub volume_ratio_lock: bool,
+    /// Locked ratio `bed_vol / radio_vol` applied whenever Radio Volume moves while locked.
+    pub bed_to_radio_ratio: f32,
+    /// Automatically analyze ambience loudness when loading/swapping a bed loop.
+    pub auto_analyze_bed: bool,
 }
 
 impl Default for TacnetConfig {
@@ -39,6 +45,9 @@ impl Default for TacnetConfig {
             arc_minutes: 25.0,
             output_device_id: None,
             output_device_name: None,
+            volume_ratio_lock: true,
+            bed_to_radio_ratio: 0.30,
+            auto_analyze_bed: true,
         }
     }
 }
@@ -196,6 +205,10 @@ impl TacnetConfig {
         self.rf_noise_db = self.rf_noise_db.clamp(-60.0, -25.0);
         self.start_phase = self.start_phase.clamp(1, 5);
         self.arc_minutes = self.arc_minutes.clamp(1.0, 240.0);
+        if !self.bed_to_radio_ratio.is_finite() {
+            self.bed_to_radio_ratio = 0.30;
+        }
+        self.bed_to_radio_ratio = self.bed_to_radio_ratio.clamp(0.0, 1.5);
         self
     }
 }
@@ -230,6 +243,9 @@ mod tests {
             arc_minutes: 30.0,
             output_device_id: Some("wasapi:{0.0.0.00000000}.{test-guid}".to_string()),
             output_device_name: Some("Virtual Audio Output".to_string()),
+            volume_ratio_lock: true,
+            bed_to_radio_ratio: 0.365,
+            auto_analyze_bed: true,
         };
         let cfg_path = tmp.join(CONFIG_FILENAME);
         cfg.save_to(&cfg_path).unwrap();

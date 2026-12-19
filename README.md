@@ -16,9 +16,10 @@ A standalone, 100% pure-Rust tactical radio net simulator, real-time DSP mixer, 
   - Direct Windows WASAPI output via `cpal 0.18` fed by a lock-free SPSC `ringbuf 0.5.2` (zero heap allocations, zero mutex locks, and zero I/O inside the audio callback), with a live **searchable Output Device Selector** (supports large 25+ device virtual/hardware setups, multi-channel endpoints, instant hot-switching, and persistent endpoint ID + name fallback across restarts).
   - Automatic 4-point Catmull-Rom cubic resampling from internal `48 kHz` DSP to any WASAPI mixer sample rate (`44.1 kHz`, `48 kHz`, `96 kHz`, `192 kHz`) plus clean mono/stereo/multi-channel routing.
   - Continuous band-limited pink/white RF receiver noise floor (`-60` to `-25 dBFS` + mute), per-exchange subtle biquad RF bandpass tilt (`260–3550 Hz`), `-6 dB` EAS alert tone attenuation (with live on/off toggle), authentic PTT/squelch SFX insertion, and a `5 ms` lookahead hearing-safe master brickwall peak limiter at `-1.5 dBFS`.
-- **Click-Free Ambience Bed Mixer:**
+- **Click-Free Ambience Bed Mixer & Auto-Leveling:**
   - Streams and sample-accurately loops `.opus`, `.ogg` (Opus & Vorbis), `.flac`, `.wav`, and `.mp3` files via pure-Rust `symphonia 0.6` + `symphonia-opus` with zero gap at the wrap.
   - Prominent **ON / OFF** toggle (`B` hotkey) with a smooth `30 ms` gain ramp (zero click/pop), independent volume slider, automatic scanning of `assets/beds/`, and runtime **Browse...** hot-swap without restarting playback.
+  - **Automatic Ambience Loudness Analysis & Volume Ratio Lock:** Analyzes broadband and `300–3400 Hz` speech-band RMS of any loaded ambience loop on a background thread, computes an optimal bed-to-radio balance relative to `-16 LUFS` voice clips, locks the bed-to-radio ratio proportionally as you adjust Radio Volume, and includes a one-click **Reset Volumes** button that restores optimal radio/RF/bed defaults and enables Ratio Lock.
   - Persists user settings to portable `tacnet_config.json` next to the executable.
 - **Built-In Offline Session Exporter (GUI Tab + Headless CLI):**
   - Renders unique N-minute `.flac` (pure Rust `flacenc`), `.wav` (`hound`), or `.opus` (via `ffmpeg`) sessions faster-than-realtime (`~100x` realtime) alongside a synced `.transcript.txt` timeline log.

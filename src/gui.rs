@@ -7,6 +7,7 @@ use crate::config::{
     to_portable_path,
 };
 use crate::director::DirectorConfig;
+use crate::dsp::{BedAnalysis, analyze_bed_loudness};
 use crate::export::{ExportOptions, ExportReport, run_export};
 use crate::manifest::{BattlePhase, Manifest};
 use anyhow::Result;
@@ -111,6 +112,10 @@ struct TacnetApp {
     device_picker_open: bool,
     device_search: String,
     device_switch_error: Option<String>,
+    bed_analyzing: bool,
+    bed_analysis_result: Arc<Mutex<Option<(String, bool, Result<BedAnalysis, String>)>>>,
+    bed_analysis: Option<(String, BedAnalysis)>,
+    bed_analysis_error: Option<String>,
     manifest: Option<Manifest>,
     startup_error: Option<String>,
     session: Option<LiveSession>,
@@ -182,7 +187,7 @@ impl TacnetApp {
         let export_include_bed = config.bed_enabled && config.selected_bed.is_some();
         let export_eas_enabled = config.eas_enabled;
 
-        Self {
+        let mut app = Self {
             base_dir: args.base_dir,
             assets_dir: args.assets_dir,
             config_path: args.config_path,
@@ -192,6 +197,10 @@ impl TacnetApp {
             device_picker_open: false,
             device_search: String::new(),
             device_switch_error: None,
+            bed_analyzing: false,
+            bed_analysis_result: Arc::new(Mutex::new(None)),
+            bed_analysis: None,
+            bed_analysis_error: None,
             manifest: manifest_opt,
             startup_error,
             session: session_opt,
@@ -206,7 +215,11 @@ impl TacnetApp {
             export_format: ExportFormat::Flac,
             export_out_path: default_export_path,
             export_job: ExportJobState::default(),
+        };
+        if app.config.selected_bed.is_some() {
+            app.trigger_bed_analysis(false);
         }
+        app
     }
 
     fn save_config(&self) {
@@ -228,11 +241,125 @@ impl TacnetApp {
 
     fn apply_bed_selection(&mut self, stored_path: Option<String>) {
         self.config.selected_bed = stored_path.clone();
+        self.bed_analysis = None;
+        self.bed_analysis_error = None;
         if let Some(sess) = &self.session {
-            let resolved = stored_path.map(|s| resolve_bed_path(&self.base_dir, &s));
+            let resolved = stored_path
+                .as_deref()
+                .map(|s| resolve_bed_path(&self.base_dir, s));
             sess.controls.send(ControlCommand::SwapBed(resolved));
         }
         self.save_config();
+        if stored_path.is_some() {
+            self.trigger_bed_analysis(self.config.auto_analyze_bed);
+        } else {
+            self.bed_analyzing = false;
+        }
+    }
+
+    fn trigger_bed_analysis(&mut self, apply_on_finish: bool) {
+        let Some(stored) = self.config.selected_bed.clone() else {
+            self.bed_analyzing = false;
+            self.bed_analysis = None;
+            self.bed_analysis_error = None;
+            return;
+        };
+        let full_path = resolve_bed_path(&self.base_dir, &stored);
+        if !full_path.exists() {
+            self.bed_analyzing = false;
+            self.bed_analysis_error = Some(format!(
+                "Ambience file not found: {}",
+                full_path.display()
+            ));
+            return;
+        }
+        self.bed_analyzing = true;
+        self.bed_analysis_error = None;
+        let slot = Arc::clone(&self.bed_analysis_result);
+        thread::spawn(move || {
+            let res = analyze_bed_loudness(&full_path).map_err(|e| format!("{:#}", e));
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((stored, apply_on_finish, res));
+            }
+        });
+    }
+
+    fn poll_bed_analysis(&mut self) {
+        let finished = self
+            .bed_analysis_result
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some((stored, apply_on_finish, res)) = finished else {
+            return;
+        };
+        if self.config.selected_bed.as_deref() != Some(stored.as_str()) {
+            return;
+        }
+        self.bed_analyzing = false;
+        match res {
+            Ok(analysis) => {
+                self.bed_analysis = Some((stored, analysis));
+                self.bed_analysis_error = None;
+                if apply_on_finish {
+                    self.config.bed_to_radio_ratio = analysis.optimal_bed_vol.clamp(0.0, 1.5);
+                    self.config.bed_vol =
+                        (self.config.radio_vol * self.config.bed_to_radio_ratio).clamp(0.0, 1.0);
+                    if let Some(sess) = &self.session {
+                        sess.controls.set_bed_vol(self.config.bed_vol);
+                    }
+                    self.save_config();
+                }
+            }
+            Err(err) => {
+                self.bed_analysis_error = Some(err);
+            }
+        }
+    }
+
+    fn apply_optimal_volume_defaults(&mut self) {
+        self.config.radio_vol = 1.0;
+        self.config.rf_noise_db = -42.0;
+        self.config.rf_noise_muted = false;
+        self.config.volume_ratio_lock = true;
+
+        if let Some(sess) = &self.session {
+            sess.controls.set_radio_vol(self.config.radio_vol);
+            sess.controls.send(ControlCommand::SetRfNoise {
+                db: self.config.rf_noise_db,
+                muted: false,
+            });
+        }
+
+        let cached_optimal = self
+            .bed_analysis
+            .as_ref()
+            .and_then(|(stored, analysis)| {
+                if self.config.selected_bed.as_deref() == Some(stored.as_str()) {
+                    Some(analysis.optimal_bed_vol)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(opt_bed) = cached_optimal {
+            self.config.bed_to_radio_ratio = opt_bed.clamp(0.0, 1.5);
+            self.config.bed_vol = opt_bed.clamp(0.0, 1.0);
+            if let Some(sess) = &self.session {
+                sess.controls.set_bed_vol(self.config.bed_vol);
+            }
+            self.save_config();
+        } else {
+            self.config.bed_to_radio_ratio = 0.30;
+            self.config.bed_vol = 0.30;
+            if let Some(sess) = &self.session {
+                sess.controls.set_bed_vol(self.config.bed_vol);
+            }
+            self.save_config();
+            if self.config.selected_bed.is_some() {
+                self.trigger_bed_analysis(true);
+            }
+        }
     }
 
     fn toggle_bed(&mut self) {
@@ -925,12 +1052,20 @@ impl TacnetApp {
                                     .show_value(false)
                                     .step_by(1.0),
                             )
-                            .on_hover_text("Adjust master radio voice and RF noise volume (0%-150%).")
+                            .on_hover_text("Adjust master radio voice and RF noise volume (0%-150%). When Ratio Lock is ON, Ambience Bed volume scales proportionally.")
                             .changed()
                         {
                             self.config.radio_vol = rv_pct / 100.0;
+                            if self.config.volume_ratio_lock {
+                                self.config.bed_vol = (self.config.radio_vol
+                                    * self.config.bed_to_radio_ratio)
+                                    .clamp(0.0, 1.0);
+                            }
                             if let Some(sess) = &self.session {
                                 sess.controls.set_radio_vol(self.config.radio_vol);
+                                if self.config.volume_ratio_lock {
+                                    sess.controls.set_bed_vol(self.config.bed_vol);
+                                }
                             }
                             self.save_config();
                         }
@@ -972,6 +1107,51 @@ impl TacnetApp {
                                 });
                             }
                             self.save_config();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let locked = self.config.volume_ratio_lock;
+                        let lock_bg = if locked {
+                            Color32::from_rgb(30, 96, 66)
+                        } else {
+                            Color32::from_rgb(32, 40, 50)
+                        };
+                        let lock_label = if locked {
+                            format!(
+                                "🔒 Ratio Lock ({:.0}%)",
+                                self.config.bed_to_radio_ratio * 100.0
+                            )
+                        } else {
+                            "🔓 Ratio Unlocked".to_string()
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lock_label)
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(lock_bg),
+                            )
+                            .on_hover_text("Lock the Ambience Bed volume proportionally to Radio Volume so adjusting Radio Volume keeps your exact background balance. Moving Bed Vol while locked updates the locked ratio.")
+                            .clicked()
+                        {
+                            self.config.volume_ratio_lock = !self.config.volume_ratio_lock;
+                            if self.config.volume_ratio_lock && self.config.radio_vol > 0.01 {
+                                self.config.bed_to_radio_ratio =
+                                    (self.config.bed_vol / self.config.radio_vol).clamp(0.0, 1.5);
+                            }
+                            self.save_config();
+                        }
+
+                        if ui
+                            .button(RichText::new("↺ Reset Volumes").size(11.5))
+                            .on_hover_text("Reset Radio Volume to 100%, RF Noise to -42 dBFS, set Ambience Bed to its analyzed optimal balance, and enable Ratio Lock.")
+                            .clicked()
+                        {
+                            self.apply_optimal_volume_defaults();
                         }
                     });
                 });
@@ -1082,16 +1262,83 @@ impl TacnetApp {
                                     .show_value(false)
                                     .step_by(1.0),
                             )
-                            .on_hover_text("Adjust the background ambience bed volume independently of the radio net (0%-100%).")
+                            .on_hover_text("Adjust the background ambience bed volume (0%-100%). When Ratio Lock is ON, adjusting this updates the locked bed-to-radio ratio.")
                             .changed()
                         {
                             self.config.bed_vol = bv_pct / 100.0;
+                            if self.config.volume_ratio_lock && self.config.radio_vol > 0.01 {
+                                self.config.bed_to_radio_ratio =
+                                    (self.config.bed_vol / self.config.radio_vol).clamp(0.0, 1.5);
+                            }
                             if let Some(sess) = &self.session {
                                 sess.controls.set_bed_vol(self.config.bed_vol);
                             }
                             self.save_config();
                         }
                     });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let mut auto_an = self.config.auto_analyze_bed;
+                        if ui
+                            .checkbox(&mut auto_an, "Auto-Analyze")
+                            .on_hover_text("Automatically analyze ambience loudness whenever you load or swap a background loop and apply an optimal bed-to-radio ratio.")
+                            .changed()
+                        {
+                            self.config.auto_analyze_bed = auto_an;
+                            self.save_config();
+                            if auto_an && self.config.selected_bed.is_some() {
+                                self.config.volume_ratio_lock = true;
+                                self.trigger_bed_analysis(true);
+                            }
+                        }
+
+                        let can_analyze =
+                            self.config.selected_bed.is_some() && !self.bed_analyzing;
+                        if ui
+                            .add_enabled(
+                                can_analyze,
+                                egui::Button::new(RichText::new("⚡ Analyze & Level").size(11.5)),
+                            )
+                            .on_hover_text("Analyze the current ambience loop's broadband and speech-band loudness, set Bed Volume to the optimal balance relative to radio voices, and lock the ratio.")
+                            .clicked()
+                        {
+                            self.config.volume_ratio_lock = true;
+                            self.trigger_bed_analysis(true);
+                        }
+                    });
+
+                    if self.bed_analyzing {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Analyzing ambience loudness...")
+                                .monospace()
+                                .size(10.5)
+                                .color(Color32::from_rgb(236, 196, 88)),
+                        );
+                    } else if let Some((_, a)) = &self.bed_analysis {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Analyzed ({:.0}s): RMS {:.1} · Speech {:.1} · Peak {:.1} dBFS → Optimal {:.0}%",
+                                a.analyzed_s,
+                                a.rms_dbfs,
+                                a.speech_band_dbfs,
+                                a.peak_dbfs,
+                                a.optimal_bed_vol * 100.0
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_rgb(138, 176, 158)),
+                        );
+                    } else if let Some(err) = &self.bed_analysis_error {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!("Analysis error: {}", err))
+                                .size(10.5)
+                                .color(Color32::from_rgb(240, 120, 100)),
+                        );
+                    }
 
                     if let Some(err) = snap.and_then(|s| s.bed_error.as_deref()) {
                         ui.add_space(4.0);
@@ -1491,6 +1738,7 @@ impl TacnetApp {
 impl eframe::App for TacnetApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_hotkeys(ctx);
+        self.poll_bed_analysis();
         self.poll_export_job();
 
         // Keep VU meters, clocks, and transcript log updating smoothly at ~25 FPS
