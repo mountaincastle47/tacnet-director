@@ -809,19 +809,22 @@ impl Director {
             }
         }
 
-        let lo = min_gap_ms.max(350);
-        let hi = max_gap_ms.max(lo + 100);
+        let lo = min_gap_ms.clamp(350, 1400);
+        let hi = max_gap_ms.clamp(lo + 100, 2200);
         let raw_gap = self.rng.random_range(lo..=hi) as f64;
-        let scaled_gap = (raw_gap * self.phase.gap_scale()).clamp(350.0, 4500.0) as u32;
-
         let next_valid = self.next_valid_turn_idx(ex_idx, turn_idx);
-        // Add natural dead-air breathing room when an exchange finishes (scaled by intensity)
-        // so the net breathes realistically instead of machine-gunning exchanges back-to-back.
+
+        // Keep inter-transmission gaps crisp and natural (0.35s - 2.3s max) with zero awkward 5s dead-air stalls:
+        // - Tight call/response (!allow_interleave): 0.35s - 1.1s
+        // - Handoff / interleave pause (allow_interleave): 0.55s - 1.8s
+        // - End of exchange (channel clear): 0.9s - 2.3s
         let mut post_gap_ms = if next_valid.is_none() {
-            let breath = self.rng.random_range(1200.0..=3600.0) * self.phase.gap_scale();
-            (scaled_gap + breath.round() as u32).clamp(900, 7500)
+            let base = self.rng.random_range(950.0..=2100.0) * self.phase.gap_scale();
+            base.round().clamp(850.0, 2300.0) as u32
+        } else if allow_interleave {
+            (raw_gap * self.phase.gap_scale()).round().clamp(550.0, 1800.0) as u32
         } else {
-            scaled_gap
+            (raw_gap * self.phase.gap_scale()).round().clamp(350.0, 1100.0) as u32
         };
 
         self.sim_time_s += duration_s + (post_gap_ms as f64) / 1000.0;
@@ -1162,9 +1165,18 @@ mod tests {
                     exchange_idx,
                     category,
                     turn_index,
+                    post_gap_ms,
                     ..
                 } = director.next_event()
                 {
+                    if category != ExchangeCategory::Hammerdown {
+                        assert!(
+                            post_gap_ms <= 2300,
+                            "Seed {}: excessive dead-air gap {}ms on regular turn",
+                            seed,
+                            post_gap_ms
+                        );
+                    }
                     if turn_index == 0
                         && category != ExchangeCategory::Hammerdown
                         && category != ExchangeCategory::FreqHop

@@ -108,11 +108,11 @@ impl BattlePhase {
     /// Intensity multiplier for dead-air gaps (lower = faster/hotter net).
     pub fn gap_scale(self) -> f64 {
         match self {
-            BattlePhase::Screening => 1.35,
-            BattlePhase::ContactRoe => 1.05,
-            BattlePhase::HeavySupport => 0.90,
-            BattlePhase::AttritionBrokenArrow => 0.72,
-            BattlePhase::EvacHammerdown => 0.68,
+            BattlePhase::Screening => 1.05,
+            BattlePhase::ContactRoe => 0.95,
+            BattlePhase::HeavySupport => 0.85,
+            BattlePhase::AttritionBrokenArrow => 0.75,
+            BattlePhase::EvacHammerdown => 0.70,
         }
     }
 
