@@ -1048,8 +1048,8 @@ impl TacnetApp {
                     });
 
                     ui.add_space(6.0);
-                    const MIX_BOX_W: f32 = 68.0;
-                    const MIX_SLIDER_W: f32 = 160.0;
+                    const MIX_BOX_W: f32 = 78.0;
+                    const MIX_SLIDER_W: f32 = 155.0;
                     egui::Grid::new("radio_mix_grid")
                         .num_columns(4)
                         .spacing([8.0, 6.0])
@@ -1316,12 +1316,12 @@ impl TacnetApp {
                             0.0..=100.0,
                             0,
                             "%",
-                            68.0,
+                            78.0,
                             true,
                             "Click to type an exact Ambience Bed volume percentage (0-100%) and press Enter.",
                         );
                         let mut bv_f32 = bv_pct as f32;
-                        ui.spacing_mut().slider_width = 160.0;
+                        ui.spacing_mut().slider_width = 155.0;
                         let sl_changed = ui
                             .add(
                                 egui::Slider::new(&mut bv_f32, 0.0..=100.0)
@@ -1556,7 +1556,7 @@ impl TacnetApp {
                             10.0..=2000.0,
                             0,
                             " lines",
-                            74.0,
+                            84.0,
                             auto_clear,
                             "Click to type the maximum transcript lines retained before oldest lines auto-clear (10-2000) and press Enter.",
                         ) {
@@ -1996,13 +1996,16 @@ fn numeric_input_box(
         .unwrap_or_else(|| format!("{:.*}{}", decimals, *value, suffix));
 
     let resp = ui
-        .add_enabled(
-            enabled,
-            egui::TextEdit::singleline(&mut text)
-                .id(id)
-                .desired_width(width)
-                .horizontal_align(egui::Align::Center),
-        )
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized(
+                Vec2::new(width, 20.0),
+                egui::TextEdit::singleline(&mut text)
+                    .id(id)
+                    .desired_width(width)
+                    .horizontal_align(egui::Align::Center),
+            )
+        })
+        .inner
         .on_hover_text(tooltip);
 
     if resp.gained_focus() {
