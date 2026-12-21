@@ -1048,8 +1048,8 @@ impl TacnetApp {
                     });
 
                     ui.add_space(6.0);
-                    const MIX_BOX_W: f32 = 78.0;
-                    const MIX_SLIDER_W: f32 = 155.0;
+                    const MIX_BOX_W: f32 = 84.0;
+                    const MIX_SLIDER_W: f32 = 150.0;
                     egui::Grid::new("radio_mix_grid")
                         .num_columns(4)
                         .spacing([8.0, 6.0])
@@ -1172,7 +1172,7 @@ impl TacnetApp {
                         };
                         let lock_label = if locked {
                             format!(
-                                "🔒 Ratio Lock ({:.0}%)",
+                                "🔒 Ratio Locked ({:.0}%)",
                                 self.config.bed_to_radio_ratio * 100.0
                             )
                         } else {
@@ -1316,12 +1316,12 @@ impl TacnetApp {
                             0.0..=100.0,
                             0,
                             "%",
-                            78.0,
+                            84.0,
                             true,
                             "Click to type an exact Ambience Bed volume percentage (0-100%) and press Enter.",
                         );
                         let mut bv_f32 = bv_pct as f32;
-                        ui.spacing_mut().slider_width = 155.0;
+                        ui.spacing_mut().slider_width = 150.0;
                         let sl_changed = ui
                             .add(
                                 egui::Slider::new(&mut bv_f32, 0.0..=100.0)
@@ -1556,7 +1556,7 @@ impl TacnetApp {
                             10.0..=2000.0,
                             0,
                             " lines",
-                            84.0,
+                            92.0,
                             auto_clear,
                             "Click to type the maximum transcript lines retained before oldest lines auto-clear (10-2000) and press Enter.",
                         ) {
@@ -1675,7 +1675,7 @@ impl TacnetApp {
                             0.5..=240.0,
                             1,
                             " min",
-                            86.0,
+                            92.0,
                             true,
                             "Click to type the offline export length in minutes (0.5-240) and press Enter.",
                         );
