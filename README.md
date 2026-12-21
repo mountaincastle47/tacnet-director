@@ -6,12 +6,12 @@ A standalone, 100% pure-Rust tactical radio net simulator, real-time DSP mixer, 
 
 ## Features
 
-- **Native Windows Desktop GUI (No Console Window):** Double-click `tacnet-director.exe` to open a dark military HUD built with `eframe` / `egui` (`windows_subsystem = "windows"`), featuring live stereo VU meters, a `-1.5 dBFS` brickwall limiter indicator, active half-duplex thread status cards, and an auto-scrolling timestamped comms log.
+- **Native Windows Desktop GUI (No Console Window):** Double-click `tacnet-director.exe` to open a dark military HUD built with `eframe` / `egui` (`windows_subsystem = "windows"`), featuring live stereo VU meters, a `-1.5 dBFS` brickwall limiter indicator, a live-updating battle phase display, clickable numeric inputs (click any `%` or `dBFS` value to type exact numbers), active half-duplex thread status cards, and a zero-churn auto-scrolling comms log with customizable auto-clear line limits for multi-hour sessions.
 - **Stateful Infinite Theater Director:**
-  - Progresses organically across five battle phases (`1_SCREENING` → `2_CONTACT_ROE` → `3_HEAVY_SUPPORT` → `4_ATTRITION_BROKEN_ARROW` → `5_EVAC_HAMMERDOWN`), then executes a frequency-hop bridge and cycles cleanly into a new sector.
+  - Progresses organically across five battle phases (`1_SCREENING` → `2_CONTACT_ROE` → `3_HEAVY_SUPPORT` → `4_ATTRITION_BROKEN_ARROW` → `5_EVAC_HAMMERDOWN`) with pool-proportional phase weights, then executes a frequency-hop bridge and cycles cleanly into a new sector.
   - Runs `1–3` concurrent half-duplex exchange state machines that strictly preserve turn order and only switch threads at `allow_interleave_after == true` radio handoff pauses.
   - Enforces normalized **root-family callsign collision blocking** across `primary_callsigns` and per-turn `speaker_callsign` (while exempting HQ/TOC callsigns `overlord` and `goliath`).
-  - Uses a 75% per-phase LRU cooldown queue and seedable `ChaCha8Rng` so sessions never repeat back-to-back and are reproducible on demand.
+  - Uses global cross-phase recency tracking, play-count fairness (shuffle-bag selection), organic adjacent-phase spillover, and natural inter-exchange breathing gaps with a seedable `ChaCha8Rng` so multi-hour sessions never feel repetitive and are reproducible on demand.
 - **Lock-Free Real-Time Audio & DSP Engine:**
   - Direct Windows WASAPI output via `cpal 0.18` fed by a lock-free SPSC `ringbuf 0.5.2` (zero heap allocations, zero mutex locks, and zero I/O inside the audio callback), with a live **searchable Output Device Selector** (supports large 25+ device virtual/hardware setups, multi-channel endpoints, instant hot-switching, and persistent endpoint ID + name fallback across restarts).
   - Automatic 4-point Catmull-Rom cubic resampling from internal `48 kHz` DSP to any WASAPI mixer sample rate (`44.1 kHz`, `48 kHz`, `96 kHz`, `192 kHz`) plus clean mono/stereo/multi-channel routing.

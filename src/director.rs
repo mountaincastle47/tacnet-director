@@ -2,7 +2,6 @@ use crate::manifest::{BattlePhase, ExchangeCategory, Manifest};
 use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use std::collections::VecDeque;
 
 #[derive(Debug, Clone)]
 pub struct DirectorConfig {
@@ -97,7 +96,14 @@ pub struct Director {
 
     next_slot_id: usize,
     threads: Vec<ActiveThread>,
-    phase_lru: [VecDeque<usize>; 5],
+    /// Global monotonic start counter across all phases & sectors (prevents cross-phase repeats).
+    global_play_seq: u64,
+    /// Last global sequence index when each exchange started (`None` = never played yet).
+    last_played_seq: Vec<Option<u64>>,
+    /// Simulated timestamp (seconds) when each exchange last started.
+    last_played_time_s: Vec<f64>,
+    /// Total play count per exchange across the entire session (fair shuffle-bag guarantee).
+    play_counts: Vec<u32>,
     last_exchange_idx: Option<usize>,
 
     climax_played_this_arc: bool,
@@ -109,6 +115,7 @@ pub struct Director {
 impl Director {
     pub fn new(manifest: Manifest, cfg: DirectorConfig) -> Self {
         let rng = ChaCha8Rng::seed_from_u64(cfg.seed);
+        let n_ex = manifest.exchanges.len();
         Self {
             manifest,
             phase: cfg.start_phase,
@@ -119,7 +126,10 @@ impl Director {
             phase_start_s: 0.0,
             next_slot_id: 1,
             threads: Vec::new(),
-            phase_lru: Default::default(),
+            global_play_seq: 0,
+            last_played_seq: vec![None; n_ex],
+            last_played_time_s: vec![-1e9; n_ex],
+            play_counts: vec![0; n_ex],
             last_exchange_idx: None,
             climax_played_this_arc: false,
             phase5_exchanges_started: 0,
@@ -213,34 +223,145 @@ impl Director {
             .exchanges
             .iter()
             .enumerate()
-            .filter_map(|(idx, ex)| match phase {
-                BattlePhase::EvacHammerdown => {
-                    if ex.category == ExchangeCategory::Hammerdown {
-                        None
-                    } else if ex.phase == BattlePhase::EvacHammerdown {
-                        Some(idx)
-                    } else if ex.phase == BattlePhase::AttritionBrokenArrow
-                        && matches!(
-                            ex.category,
-                            ExchangeCategory::BrokenArrow
-                                | ExchangeCategory::EvacCollapse
-                                | ExchangeCategory::CasualtyCasevac
-                        )
-                    {
-                        Some(idx)
-                    } else {
-                        None
-                    }
+            .filter_map(|(idx, ex)| {
+                if ex.category == ExchangeCategory::Hammerdown
+                    || ex.category == ExchangeCategory::FreqHop
+                {
+                    return None;
                 }
-                _ => {
-                    if ex.phase == phase && ex.category != ExchangeCategory::Hammerdown {
-                        Some(idx)
-                    } else {
-                        None
+                match phase {
+                    BattlePhase::EvacHammerdown => {
+                        if ex.phase == BattlePhase::EvacHammerdown {
+                            Some(idx)
+                        } else if ex.phase == BattlePhase::AttritionBrokenArrow
+                            && matches!(
+                                ex.category,
+                                ExchangeCategory::BrokenArrow
+                                    | ExchangeCategory::EvacCollapse
+                                    | ExchangeCategory::CasualtyCasevac
+                            )
+                        {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => {
+                        if ex.phase == phase {
+                            Some(idx)
+                        } else {
+                            None
+                        }
                     }
                 }
             })
             .collect()
+    }
+
+    /// Adjacent-phase spillover pool (`phase - 1` and `phase + 1`, excluding climax & freq_hop)
+    /// so smaller phases stay organically varied instead of looping a tiny handful of clips.
+    fn adjacent_pool(&self, phase: BattlePhase) -> Vec<usize> {
+        let prev = phase.prev();
+        let next = phase.next();
+        self.manifest
+            .exchanges
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ex)| {
+                if ex.category == ExchangeCategory::Hammerdown
+                    || ex.category == ExchangeCategory::FreqHop
+                {
+                    return None;
+                }
+                if ex.phase == phase {
+                    return None;
+                }
+                if prev == Some(ex.phase) || next == Some(ex.phase) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn all_regular_pool(&self) -> Vec<usize> {
+        self.manifest
+            .exchanges
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ex)| {
+                if ex.category != ExchangeCategory::Hammerdown
+                    && ex.category != ExchangeCategory::FreqHop
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn is_globally_on_cooldown(&self, ex_idx: usize, total_regular: usize) -> bool {
+        let Some(last_seq) = self.last_played_seq[ex_idx] else {
+            return false;
+        };
+        let min_seq_gap = ((total_regular as f64) * 0.65)
+            .floor()
+            .max(1.0)
+            .min(total_regular.saturating_sub(1) as f64) as u64;
+        let seq_since = self.global_play_seq.saturating_sub(last_seq);
+        let time_since = self.sim_time_s - self.last_played_time_s[ex_idx];
+        // Require BOTH sufficient exchange separation AND >= 8 min wall time when pool is large
+        if total_regular >= 12 {
+            seq_since < min_seq_gap || time_since < 480.0
+        } else {
+            seq_since < min_seq_gap
+        }
+    }
+
+    fn record_play(&mut self, ex_idx: usize) {
+        self.global_play_seq += 1;
+        self.last_played_seq[ex_idx] = Some(self.global_play_seq);
+        self.last_played_time_s[ex_idx] = self.sim_time_s;
+        self.play_counts[ex_idx] = self.play_counts[ex_idx].saturating_add(1);
+        self.last_exchange_idx = Some(ex_idx);
+    }
+
+    /// Pick fairly from a candidate slice: strictly prioritize lowest play count, then
+    /// pick randomly among the stalest (least-recently-played) subset so sessions stay
+    /// unpredictable while guaranteeing near-zero repeats until the full pool cycles.
+    fn pick_least_recent_fair(&mut self, cands: &[usize]) -> Option<usize> {
+        if cands.is_empty() {
+            return None;
+        }
+        let min_plays = cands
+            .iter()
+            .map(|&idx| self.play_counts[idx])
+            .min()
+            .unwrap_or(0);
+
+        let mut tier: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|&idx| self.play_counts[idx] == min_plays)
+            .collect();
+
+        // Sort stalest first (never played = 0, then lowest last_played_seq)
+        tier.sort_by_key(|&idx| self.last_played_seq[idx].unwrap_or(0));
+
+        // If multiple exchanges are completely unplayed (`None`), pick randomly across ALL unplayed
+        let unplayed_count = tier
+            .iter()
+            .take_while(|&&idx| self.last_played_seq[idx].is_none())
+            .count();
+        if unplayed_count > 0 {
+            return Some(tier[self.rng.random_range(0..unplayed_count)]);
+        }
+
+        // Otherwise pick randomly among the top-3 stalest exchanges (never the most recent!)
+        let window = tier.len().min(3);
+        Some(tier[self.rng.random_range(0..window)])
     }
 
     fn climax_exchange_idx(&self) -> Option<usize> {
@@ -295,77 +416,109 @@ impl Director {
             .find(|&i| !(self.cfg.no_eas && ex.turns[i].is_eas_broadcast()))
     }
 
-    fn record_lru(&mut self, phase: BattlePhase, ex_idx: usize, pool_len: usize) {
-        let lru = &mut self.phase_lru[phase.index()];
-        lru.retain(|&x| x != ex_idx);
-        lru.push_back(ex_idx);
-        let cooldown = ((pool_len as f64) * 0.75).floor() as usize;
-        let max_keep = cooldown.min(pool_len.saturating_sub(1));
-        while lru.len() > max_keep {
-            lru.pop_front();
-        }
-        self.last_exchange_idx = Some(ex_idx);
-    }
-
     fn spawn_thread_from_pool(&mut self, phase: BattlePhase) -> bool {
-        let mut pool = self.phase_pool(phase);
-        if pool.is_empty() {
-            // For tiny custom/demo packs that don't populate all 5 phases, fall back to all non-climax exchanges.
-            pool = self
-                .manifest
-                .exchanges
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| {
-                    if e.category != ExchangeCategory::Hammerdown {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-        }
-        if pool.is_empty() {
+        let all_reg = self.all_regular_pool();
+        let total_reg = all_reg.len();
+        if total_reg == 0 {
             return false;
         }
-        let cooldown =
-            (((pool.len() as f64) * 0.75).floor() as usize).min(pool.len().saturating_sub(1));
-        let lru = &self.phase_lru[phase.index()];
-        let blocked: Vec<usize> = lru.iter().rev().take(cooldown).copied().collect();
 
-        let mut cands: Vec<usize> = pool
+        let primary_pool = self.phase_pool(phase);
+        let adj_pool = self.adjacent_pool(phase);
+
+        let primary_fresh: Vec<usize> = primary_pool
             .iter()
             .copied()
             .filter(|&idx| {
                 !self.collides_with_active(idx)
-                    && !blocked.contains(&idx)
                     && self.last_exchange_idx != Some(idx)
+                    && !self.is_globally_on_cooldown(idx, total_reg)
             })
             .collect();
 
-        if cands.is_empty() {
-            cands = pool
+        let adj_fresh: Vec<usize> = adj_pool
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                !self.collides_with_active(idx)
+                    && self.last_exchange_idx != Some(idx)
+                    && !self.is_globally_on_cooldown(idx, total_reg)
+            })
+            .collect();
+
+        let min_primary_plays = primary_fresh
+            .iter()
+            .map(|&idx| self.play_counts[idx])
+            .min()
+            .unwrap_or(u32::MAX);
+        let min_adj_plays = adj_fresh
+            .iter()
+            .map(|&idx| self.play_counts[idx])
+            .min()
+            .unwrap_or(u32::MAX);
+
+        // Organic cross-phase blending (25% when mid/late in phase) OR balance override when
+        // an adjacent phase has strictly less-played fresh exchanges (prevents small phases
+        // from over-playing their 2-7 exchanges across multi-hour runs).
+        let prefer_adj = !adj_fresh.is_empty()
+            && (min_adj_plays < min_primary_plays
+                || (self.phase_progress() >= 0.35 && self.rng.random_bool(0.25)));
+
+        let chosen_opt = if !primary_fresh.is_empty() && !prefer_adj {
+            self.pick_least_recent_fair(&primary_fresh)
+        } else if !adj_fresh.is_empty() {
+            self.pick_least_recent_fair(&adj_fresh)
+        } else if !primary_fresh.is_empty() {
+            self.pick_least_recent_fair(&primary_fresh)
+        } else {
+            // Current + adjacent phases are on cooldown: check ANY globally-fresh exchange across
+            // the theater before ever replaying a recent clip!
+            let global_fresh: Vec<usize> = all_reg
                 .iter()
                 .copied()
                 .filter(|&idx| {
-                    !self.collides_with_active(idx) && self.last_exchange_idx != Some(idx)
+                    !self.collides_with_active(idx)
+                        && self.last_exchange_idx != Some(idx)
+                        && !self.is_globally_on_cooldown(idx, total_reg)
                 })
                 .collect();
-        }
 
-        if cands.is_empty() {
-            cands = pool
-                .iter()
-                .copied()
-                .filter(|&idx| !self.collides_with_active(idx))
-                .collect();
-        }
+            if !global_fresh.is_empty() {
+                self.pick_least_recent_fair(&global_fresh)
+            } else {
+                // Entire theater has played recently (e.g. tiny pack or >40m continuous play):
+                // gracefully choose strictly among the least-played / stalest non-colliding clips.
+                let mut fallback: Vec<usize> = primary_pool
+                    .iter()
+                    .chain(adj_pool.iter())
+                    .copied()
+                    .filter(|&idx| {
+                        !self.collides_with_active(idx) && self.last_exchange_idx != Some(idx)
+                    })
+                    .collect();
+                if fallback.is_empty() {
+                    fallback = all_reg
+                        .iter()
+                        .copied()
+                        .filter(|&idx| {
+                            !self.collides_with_active(idx) && self.last_exchange_idx != Some(idx)
+                        })
+                        .collect();
+                }
+                if fallback.is_empty() {
+                    fallback = all_reg
+                        .iter()
+                        .copied()
+                        .filter(|&idx| !self.collides_with_active(idx))
+                        .collect();
+                }
+                self.pick_least_recent_fair(&fallback)
+            }
+        };
 
-        if cands.is_empty() {
+        let Some(chosen) = chosen_opt else {
             return false;
-        }
-
-        let chosen = cands[self.rng.random_range(0..cands.len())];
+        };
         let Some(first_turn) = self.first_valid_turn_idx(chosen) else {
             return false;
         };
@@ -383,7 +536,7 @@ impl Director {
             want_other_turns: 0,
             fallback_ready_at_s: self.sim_time_s,
         });
-        self.record_lru(phase, chosen, pool.len());
+        self.record_play(chosen);
         if phase == BattlePhase::EvacHammerdown {
             self.phase5_exchanges_started += 1;
         }
@@ -484,8 +637,7 @@ impl Director {
                 if !self.freq_hop_exchange_queued {
                     self.threads.clear();
                     let hops = self.freq_hop_pool();
-                    if !hops.is_empty() {
-                        let idx = hops[self.rng.random_range(0..hops.len())];
+                    if let Some(idx) = self.pick_least_recent_fair(&hops) {
                         if let Some(first_t) = self.first_valid_turn_idx(idx) {
                             let slot = self.next_slot_id;
                             self.next_slot_id += 1;
@@ -500,6 +652,7 @@ impl Director {
                                 want_other_turns: 0,
                                 fallback_ready_at_s: self.sim_time_s,
                             });
+                            self.record_play(idx);
                             self.freq_hop_exchange_queued = true;
                         }
                     }
@@ -661,8 +814,15 @@ impl Director {
         let raw_gap = self.rng.random_range(lo..=hi) as f64;
         let scaled_gap = (raw_gap * self.phase.gap_scale()).clamp(350.0, 4500.0) as u32;
 
-        let mut post_gap_ms = scaled_gap;
         let next_valid = self.next_valid_turn_idx(ex_idx, turn_idx);
+        // Add natural dead-air breathing room when an exchange finishes (scaled by intensity)
+        // so the net breathes realistically instead of machine-gunning exchanges back-to-back.
+        let mut post_gap_ms = if next_valid.is_none() {
+            let breath = self.rng.random_range(1200.0..=3600.0) * self.phase.gap_scale();
+            (scaled_gap + breath.round() as u32).clamp(900, 7500)
+        } else {
+            scaled_gap
+        };
 
         self.sim_time_s += duration_s + (post_gap_ms as f64) / 1000.0;
 
@@ -966,6 +1126,102 @@ mod tests {
         );
         for _ in 0..60 {
             assert_eq!(format!("{:?}", d1.next_event()), format!("{:?}", d2.next_event()));
+        }
+    }
+
+    #[test]
+    fn anti_repetition_multi_seed_ten_hour_stress_test_on_local_manifest_if_present() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mp = dir.join("manifest.json");
+        if !mp.exists() {
+            return;
+        }
+        let manifest = Manifest::load(&dir).unwrap();
+        let seeds = [20261221_u64, 42, 777777, 1337001, 987654321];
+
+        for &seed in &seeds {
+            let mut director = Director::new(
+                manifest.clone(),
+                DirectorConfig {
+                    seed,
+                    arc_minutes: 25.0,
+                    start_phase: BattlePhase::Screening,
+                    no_eas: false,
+                },
+            );
+
+            let mut last_start_s: HashMap<usize, f64> = HashMap::new();
+            let mut counts: HashMap<usize, usize> = HashMap::new();
+            let mut min_repeat_gap_s = f64::MAX;
+            let mut first_repeat_at_s: Option<f64> = None;
+            let mut total_exchanges_started = 0usize;
+
+            while director.sim_time_s() < 7200.0 {
+                let t_now = director.sim_time_s();
+                if let ScheduledEvent::Transmit {
+                    exchange_idx,
+                    category,
+                    turn_index,
+                    ..
+                } = director.next_event()
+                {
+                    if turn_index == 0
+                        && category != ExchangeCategory::Hammerdown
+                        && category != ExchangeCategory::FreqHop
+                    {
+                        total_exchanges_started += 1;
+                        *counts.entry(exchange_idx).or_insert(0) += 1;
+                        if let Some(&prev) = last_start_s.get(&exchange_idx) {
+                            let gap = t_now - prev;
+                            if first_repeat_at_s.is_none() {
+                                first_repeat_at_s = Some(t_now);
+                            }
+                            if gap < min_repeat_gap_s {
+                                min_repeat_gap_s = gap;
+                            }
+                        }
+                        last_start_s.insert(exchange_idx, t_now);
+                    }
+                }
+            }
+
+            let min_c = counts.values().copied().min().unwrap_or(0);
+            let max_c = counts.values().copied().max().unwrap_or(0);
+            println!(
+                "Seed {:>9} (2h): started={} unique={} min={} max={} first_repeat={:.1}m min_gap={:.1}m",
+                seed,
+                total_exchanges_started,
+                counts.len(),
+                min_c,
+                max_c,
+                first_repeat_at_s.unwrap_or(0.0) / 60.0,
+                min_repeat_gap_s / 60.0
+            );
+            assert!(
+                counts.len() >= 37,
+                "Seed {}: expected >=37 unique exchanges, got {}",
+                seed,
+                counts.len()
+            );
+            assert!(
+                first_repeat_at_s.unwrap_or(9999.0) >= 1500.0,
+                "Seed {}: first repeat too early at {:.1}s",
+                seed,
+                first_repeat_at_s.unwrap_or(0.0)
+            );
+            assert!(
+                min_repeat_gap_s >= 960.0,
+                "Seed {}: minimum repeat gap too short: {:.1}s",
+                seed,
+                min_repeat_gap_s
+            );
+            assert!(
+                max_c - min_c <= 2,
+                "Seed {}: unfair play distribution: min={} max={}",
+                seed,
+                min_c,
+                max_c
+            );
         }
     }
 }

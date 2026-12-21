@@ -209,7 +209,45 @@ pub struct HudState {
     pub current_speaker: String,
     pub current_exchange: String,
     pub current_transcript: String,
+    pub history_version: u64,
     pub history: VecDeque<TranscriptLine>,
+}
+
+impl HudState {
+    /// Clone all telemetry fields without duplicating the transcript history buffer every frame.
+    pub fn clone_without_history(&self) -> Self {
+        Self {
+            sector: self.sector,
+            phase: self.phase,
+            phase_progress: self.phase_progress,
+            elapsed_s: self.elapsed_s,
+            paused: self.paused,
+            radio_vol: self.radio_vol,
+            bed_vol: self.bed_vol,
+            bed_enabled: self.bed_enabled,
+            bed_name: self.bed_name.clone(),
+            bed_error: self.bed_error.clone(),
+            rf_noise_db: self.rf_noise_db,
+            rf_noise_muted: self.rf_noise_muted,
+            eas_enabled: self.eas_enabled,
+            device_id: self.device_id.clone(),
+            device_name: self.device_name.clone(),
+            device_sr: self.device_sr,
+            device_channels: self.device_channels,
+            device_notice: self.device_notice.clone(),
+            peak_l_dbfs: self.peak_l_dbfs,
+            peak_r_dbfs: self.peak_r_dbfs,
+            limiter_gr_db: self.limiter_gr_db,
+            limiter_active: self.limiter_active,
+            seed: self.seed,
+            active_threads: self.active_threads.clone(),
+            current_speaker: self.current_speaker.clone(),
+            current_exchange: self.current_exchange.clone(),
+            current_transcript: self.current_transcript.clone(),
+            history_version: self.history_version,
+            history: VecDeque::new(),
+        }
+    }
 }
 
 pub enum ControlCommand {
@@ -227,6 +265,10 @@ pub enum ControlCommand {
         device_sr: u32,
         device_channels: u16,
         device_notice: Option<String>,
+    },
+    SetLogLimit {
+        auto_clear: bool,
+        max_lines: usize,
     },
     ClearHistory,
 }
@@ -353,6 +395,8 @@ pub struct LiveAudioConfig {
     pub bed_vol: f32,
     pub rf_noise_db: f32,
     pub rf_noise_muted: bool,
+    pub log_auto_clear: bool,
+    pub log_max_lines: usize,
 }
 
 pub struct LiveSession {
@@ -448,7 +492,8 @@ impl LiveSession {
             current_speaker: "NET STANDBY".to_string(),
             current_exchange: "INITIALIZING".to_string(),
             current_transcript: String::new(),
-            history: VecDeque::with_capacity(200),
+            history_version: 0,
+            history: VecDeque::with_capacity(cfg.log_max_lines.clamp(10, 2000)),
         }));
 
         let prod_controls = Arc::clone(&controls);
@@ -456,6 +501,8 @@ impl LiveSession {
         let seed = cfg.director_cfg.seed;
         let rf_noise_db = cfg.rf_noise_db;
         let rf_noise_muted = cfg.rf_noise_muted;
+        let mut log_auto_clear = cfg.log_auto_clear;
+        let mut log_max_lines = cfg.log_max_lines.clamp(10, 2000);
         let dir_cfg = cfg.director_cfg.clone();
 
         let producer_handle = thread::Builder::new()
@@ -544,9 +591,29 @@ impl LiveSession {
                                         h.device_notice = new_notice;
                                     }
                                 }
+                                ControlCommand::SetLogLimit {
+                                    auto_clear,
+                                    max_lines,
+                                } => {
+                                    log_auto_clear = auto_clear;
+                                    log_max_lines = max_lines.clamp(10, 2000);
+                                    if log_auto_clear {
+                                        if let Ok(mut h) = prod_hud.lock() {
+                                            let mut trimmed = false;
+                                            while h.history.len() > log_max_lines {
+                                                h.history.pop_front();
+                                                trimmed = true;
+                                            }
+                                            if trimmed {
+                                                h.history_version = h.history_version.wrapping_add(1);
+                                            }
+                                        }
+                                    }
+                                }
                                 ControlCommand::ClearHistory => {
                                     if let Ok(mut h) = prod_hud.lock() {
                                         h.history.clear();
+                                        h.history_version = h.history_version.wrapping_add(1);
                                     }
                                 }
                             }
@@ -649,9 +716,11 @@ impl LiveSession {
                                         text: transcript,
                                         is_system: is_eas,
                                     });
-                                    while h.history.len() > 250 {
+                                    let cap = if log_auto_clear { log_max_lines } else { 5000 };
+                                    while h.history.len() > cap {
                                         h.history.pop_front();
                                     }
+                                    h.history_version = h.history_version.wrapping_add(1);
                                 }
                             }
                             ScheduledEvent::FreqHopSweep {
@@ -690,9 +759,11 @@ impl LiveSession {
                                         ),
                                         is_system: true,
                                     });
-                                    while h.history.len() > 250 {
+                                    let cap = if log_auto_clear { log_max_lines } else { 5000 };
+                                    while h.history.len() > cap {
                                         h.history.pop_front();
                                     }
+                                    h.history_version = h.history_version.wrapping_add(1);
                                 }
                             }
                         }

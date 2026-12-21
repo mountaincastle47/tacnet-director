@@ -1,5 +1,5 @@
 use crate::audio::{
-    ControlCommand, HudState, LiveAudioConfig, LiveSession, OutputDeviceInfo,
+    ControlCommand, HudState, LiveAudioConfig, LiveSession, OutputDeviceInfo, TranscriptLine,
     enumerate_output_devices,
 };
 use crate::config::{
@@ -122,6 +122,8 @@ struct TacnetApp {
     tab: ActiveTab,
     auto_scroll: bool,
     seed: u64,
+    cached_history_ver: u64,
+    cached_history: Vec<TranscriptLine>,
 
     // Export tab state
     export_minutes: f64,
@@ -172,6 +174,8 @@ impl TacnetApp {
                     bed_vol: config.bed_vol,
                     rf_noise_db: config.rf_noise_db,
                     rf_noise_muted: config.rf_noise_muted,
+                    log_auto_clear: config.log_auto_clear,
+                    log_max_lines: config.log_max_lines,
                 };
                 match LiveSession::start(m.clone(), live_cfg) {
                     Ok(sess) => (Some(m), Some(sess), None),
@@ -207,6 +211,8 @@ impl TacnetApp {
             tab: ActiveTab::LiveNet,
             auto_scroll: true,
             seed: args.seed,
+            cached_history_ver: u64::MAX,
+            cached_history: Vec::new(),
             export_minutes: 30.0,
             export_seed_text,
             export_start_phase,
@@ -1000,15 +1006,15 @@ impl TacnetApp {
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        let live_phase = snap.map(|s| s.phase).unwrap_or_else(|| {
+                            BattlePhase::from_number(self.config.start_phase)
+                                .unwrap_or(BattlePhase::Screening)
+                        });
+                        let mut selected_p = live_phase.number();
                         ui.label("Phase:");
-                        let mut selected_p = self.config.start_phase;
                         egui::ComboBox::from_id_salt("start_phase_combo")
-                            .selected_text(
-                                BattlePhase::from_number(selected_p)
-                                    .unwrap_or(BattlePhase::Screening)
-                                    .display_name(),
-                            )
-                            .width(210.0)
+                            .selected_text(live_phase.display_name())
+                            .width(215.0)
                             .show_ui(ui, |ui| {
                                 for p in BattlePhase::ALL {
                                     if ui
@@ -1024,12 +1030,12 @@ impl TacnetApp {
                                 }
                             })
                             .response
-                            .on_hover_text("Jump immediately to a specific battle phase (1-5) and save it as the startup phase.");
+                            .on_hover_text("Shows the live currently playing battle phase (updates automatically as the theater escalates). Click to jump immediately to another phase.");
 
                         ui.add_space(8.0);
                         let mut eas = self.config.eas_enabled;
                         if ui
-                            .checkbox(&mut eas, "EAS Alert Tone (-6 dB)")
+                            .checkbox(&mut eas, "EAS Alert (-6 dB)")
                             .on_hover_text("Enable or skip Emergency Alert System klaxon broadcasts (attenuated by -6 dB when enabled).")
                             .changed()
                         {
@@ -1042,20 +1048,30 @@ impl TacnetApp {
                     });
 
                     ui.add_space(6.0);
-                    // Radio Volume 0..150%
+                    // Radio Volume 0..150% (click percentage to type exact value, or drag slider)
                     ui.horizontal(|ui| {
-                        ui.label(format!("Radio Vol: {:3.0}%", self.config.radio_vol * 100.0));
-                        let mut rv_pct = self.config.radio_vol * 100.0;
-                        if ui
+                        ui.label("Radio Vol:");
+                        let mut rv_pct = (self.config.radio_vol * 100.0).round();
+                        let dv_changed = ui
+                            .add(
+                                egui::DragValue::new(&mut rv_pct)
+                                    .range(0.0..=150.0)
+                                    .speed(0.5)
+                                    .fixed_decimals(0)
+                                    .suffix("%"),
+                            )
+                            .on_hover_text("Click to type an exact Radio Volume percentage (0-150%) or drag horizontally.")
+                            .changed();
+                        let sl_changed = ui
                             .add(
                                 egui::Slider::new(&mut rv_pct, 0.0..=150.0)
                                     .show_value(false)
                                     .step_by(1.0),
                             )
                             .on_hover_text("Adjust master radio voice and RF noise volume (0%-150%). When Ratio Lock is ON, Ambience Bed volume scales proportionally.")
-                            .changed()
-                        {
-                            self.config.radio_vol = rv_pct / 100.0;
+                            .changed();
+                        if dv_changed || sl_changed {
+                            self.config.radio_vol = (rv_pct / 100.0).clamp(0.0, 1.5);
                             if self.config.volume_ratio_lock {
                                 self.config.bed_vol = (self.config.radio_vol
                                     * self.config.bed_to_radio_ratio)
@@ -1071,16 +1087,31 @@ impl TacnetApp {
                         }
                     });
 
-                    // RF Receiver Noise Floor (-60..-25 dBFS) + Mute
+                    // RF Receiver Noise Floor (-60..-25 dBFS) + click-to-type + Mute
                     ui.horizontal(|ui| {
-                        let rf_txt = if self.config.rf_noise_muted {
-                            "RF Noise: MUTED".to_string()
-                        } else {
-                            format!("RF Noise: {:3.0} dBFS", self.config.rf_noise_db)
-                        };
-                        ui.label(rf_txt);
-                        let mut rf_db = self.config.rf_noise_db;
-                        let mut changed = ui
+                        ui.label("RF Noise:");
+                        let mut rf_db = self.config.rf_noise_db.round();
+                        let mut changed = false;
+                        if self.config.rf_noise_muted {
+                            ui.label(
+                                RichText::new("MUTED")
+                                    .monospace()
+                                    .color(Color32::from_rgb(200, 140, 120)),
+                            );
+                        } else if ui
+                            .add(
+                                egui::DragValue::new(&mut rf_db)
+                                    .range(-60.0..=-25.0)
+                                    .speed(0.5)
+                                    .fixed_decimals(0)
+                                    .suffix(" dBFS"),
+                            )
+                            .on_hover_text("Click to type an exact RF receiver noise floor in dBFS (-60 to -25) or drag horizontally.")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
                             .add_enabled(
                                 !self.config.rf_noise_muted,
                                 egui::Slider::new(&mut rf_db, -60.0..=-25.0)
@@ -1088,7 +1119,10 @@ impl TacnetApp {
                                     .step_by(1.0),
                             )
                             .on_hover_text("Adjust the continuous band-limited SINCGARS receiver hiss floor (-60 to -25 dBFS).")
-                            .changed();
+                            .changed()
+                        {
+                            changed = true;
+                        }
                         let mut muted = self.config.rf_noise_muted;
                         if ui
                             .checkbox(&mut muted, "Mute")
@@ -1098,11 +1132,11 @@ impl TacnetApp {
                             changed = true;
                         }
                         if changed {
-                            self.config.rf_noise_db = rf_db;
+                            self.config.rf_noise_db = rf_db.clamp(-60.0, -25.0);
                             self.config.rf_noise_muted = muted;
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::SetRfNoise {
-                                    db: rf_db,
+                                    db: self.config.rf_noise_db,
                                     muted,
                                 });
                             }
@@ -1198,9 +1232,10 @@ impl TacnetApp {
                         ui.label("Loop:");
                         let current_label = self.current_bed_label();
                         let mut newly_picked: Option<Option<String>> = None;
+                        let combo_w = (ui.available_width() - 120.0).clamp(130.0, 235.0);
                         egui::ComboBox::from_id_salt("bed_selector_combo")
                             .selected_text(current_label)
-                            .width(240.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(
@@ -1254,18 +1289,28 @@ impl TacnetApp {
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(format!("Bed Vol: {:3.0}%", self.config.bed_vol * 100.0));
-                        let mut bv_pct = self.config.bed_vol * 100.0;
-                        if ui
+                        ui.label("Bed Vol:");
+                        let mut bv_pct = (self.config.bed_vol * 100.0).round();
+                        let dv_changed = ui
+                            .add(
+                                egui::DragValue::new(&mut bv_pct)
+                                    .range(0.0..=100.0)
+                                    .speed(0.5)
+                                    .fixed_decimals(0)
+                                    .suffix("%"),
+                            )
+                            .on_hover_text("Click to type an exact Ambience Bed volume percentage (0-100%) or drag horizontally.")
+                            .changed();
+                        let sl_changed = ui
                             .add(
                                 egui::Slider::new(&mut bv_pct, 0.0..=100.0)
                                     .show_value(false)
                                     .step_by(1.0),
                             )
                             .on_hover_text("Adjust the background ambience bed volume (0%-100%). When Ratio Lock is ON, adjusting this updates the locked bed-to-radio ratio.")
-                            .changed()
-                        {
-                            self.config.bed_vol = bv_pct / 100.0;
+                            .changed();
+                        if dv_changed || sl_changed {
+                            self.config.bed_vol = (bv_pct / 100.0).clamp(0.0, 1.0);
                             if self.config.volume_ratio_lock && self.config.radio_vol > 0.01 {
                                 self.config.bed_to_radio_ratio =
                                     (self.config.bed_vol / self.config.radio_vol).clamp(0.0, 1.5);
@@ -1298,7 +1343,7 @@ impl TacnetApp {
                         if ui
                             .add_enabled(
                                 can_analyze,
-                                egui::Button::new(RichText::new("⚡ Analyze & Level").size(11.5)),
+                                egui::Button::new(RichText::new("⚡ Analyze").size(11.5)),
                             )
                             .on_hover_text("Analyze the current ambience loop's broadband and speech-band loudness, set Bed Volume to the optimal balance relative to radio voices, and lock the ratio.")
                             .clicked()
@@ -1318,25 +1363,31 @@ impl TacnetApp {
                         );
                     } else if let Some((_, a)) = &self.bed_analysis {
                         ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Analyzed ({:.0}s): RMS {:.1} · Speech {:.1} · Peak {:.1} dBFS → Optimal {:.0}%",
-                                a.analyzed_s,
-                                a.rms_dbfs,
-                                a.speech_band_dbfs,
-                                a.peak_dbfs,
-                                a.optimal_bed_vol * 100.0
-                            ))
-                            .monospace()
-                            .size(10.5)
-                            .color(Color32::from_rgb(138, 176, 158)),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Analyzed ({:.0}s): RMS {:.1} · Speech {:.1} · Peak {:.1} dBFS → Opt {:.0}%",
+                                    a.analyzed_s,
+                                    a.rms_dbfs,
+                                    a.speech_band_dbfs,
+                                    a.peak_dbfs,
+                                    a.optimal_bed_vol * 100.0
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(Color32::from_rgb(138, 176, 158)),
+                            )
+                            .wrap(),
                         );
                     } else if let Some(err) = &self.bed_analysis_error {
                         ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(format!("Analysis error: {}", err))
-                                .size(10.5)
-                                .color(Color32::from_rgb(240, 120, 100)),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Analysis error: {}", err))
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(240, 120, 100)),
+                            )
+                            .wrap(),
                         );
                     }
 
@@ -1451,23 +1502,14 @@ impl TacnetApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("LIVE COMMS TRANSCRIPT LOG")
-                            .strong()
-                            .size(12.0)
-                            .color(Color32::from_rgb(120, 200, 160)),
+                        RichText::new(format!(
+                            "LIVE COMMS LOG ({})",
+                            self.cached_history.len()
+                        ))
+                        .strong()
+                        .size(12.0)
+                        .color(Color32::from_rgb(120, 200, 160)),
                     );
-                    if let Some(st) = snap {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "NOW TX: <{}>  ({})",
-                                st.current_speaker, st.current_exchange
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(Color32::from_rgb(240, 212, 118)),
-                        );
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button("Clear")
@@ -1480,8 +1522,60 @@ impl TacnetApp {
                         }
                         ui.checkbox(&mut self.auto_scroll, "Auto-scroll")
                             .on_hover_text("Automatically keep the comms log scrolled to the newest incoming transmission.");
+
+                        let mut max_lines = self.config.log_max_lines;
+                        let mut auto_clear = self.config.log_auto_clear;
+                        let mut log_cfg_changed = false;
+
+                        if ui
+                            .add_enabled(
+                                auto_clear,
+                                egui::DragValue::new(&mut max_lines)
+                                    .range(10..=2000)
+                                    .speed(5)
+                                    .suffix(" lines"),
+                            )
+                            .on_hover_text("Click to type the maximum transcript lines retained before oldest lines auto-clear (10-2000). Keeps multi-hour sessions zero-lag.")
+                            .changed()
+                        {
+                            log_cfg_changed = true;
+                        }
+                        if ui
+                            .checkbox(&mut auto_clear, "Auto-clear")
+                            .on_hover_text("Automatically trim oldest transcript lines past the line limit so running continuously for hours never lags or grows memory.")
+                            .changed()
+                        {
+                            log_cfg_changed = true;
+                        }
+                        if log_cfg_changed {
+                            self.config.log_auto_clear = auto_clear;
+                            self.config.log_max_lines = max_lines.clamp(10, 2000);
+                            if let Some(sess) = &self.session {
+                                sess.controls.send(ControlCommand::SetLogLimit {
+                                    auto_clear: self.config.log_auto_clear,
+                                    max_lines: self.config.log_max_lines,
+                                });
+                            }
+                            self.save_config();
+                        }
                     });
                 });
+
+                if let Some(st) = snap {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "NOW PLAYING: {}  |  NOW TX: <{}> ({})",
+                                st.phase.display_name(),
+                                st.current_speaker,
+                                st.current_exchange
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(240, 212, 118)),
+                        );
+                    });
+                }
 
                 ui.separator();
 
@@ -1491,38 +1585,36 @@ impl TacnetApp {
                     .max_height(scroll_height)
                     .stick_to_bottom(self.auto_scroll)
                     .show(ui, |ui| {
-                        if let Some(st) = snap {
-                            for line in &st.history {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("[{}]", fmt_hhmmss(line.timestamp_s)))
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(112, 134, 152)),
-                                    );
-                                    let spk_color = if line.is_system {
-                                        Color32::from_rgb(240, 96, 96)
-                                    } else {
-                                        Color32::from_rgb(106, 226, 152)
-                                    };
-                                    ui.label(
-                                        RichText::new(format!("<{}>", line.speaker))
-                                            .strong()
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(spk_color),
-                                    );
-                                    ui.label(
-                                        RichText::new(&line.text)
-                                            .size(12.5)
-                                            .color(if line.is_system {
-                                                Color32::from_rgb(248, 174, 150)
-                                            } else {
-                                                Color32::from_rgb(224, 232, 238)
-                                            }),
-                                    );
-                                });
-                            }
+                        for line in &self.cached_history {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("[{}]", fmt_hhmmss(line.timestamp_s)))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(112, 134, 152)),
+                                );
+                                let spk_color = if line.is_system {
+                                    Color32::from_rgb(240, 96, 96)
+                                } else {
+                                    Color32::from_rgb(106, 226, 152)
+                                };
+                                ui.label(
+                                    RichText::new(format!("<{}>", line.speaker))
+                                        .strong()
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(spk_color),
+                                );
+                                ui.label(
+                                    RichText::new(&line.text)
+                                        .size(12.5)
+                                        .color(if line.is_system {
+                                            Color32::from_rgb(248, 174, 150)
+                                        } else {
+                                            Color32::from_rgb(224, 232, 238)
+                                        }),
+                                );
+                            });
                         }
                     });
             });
@@ -1744,10 +1836,15 @@ impl eframe::App for TacnetApp {
         // Keep VU meters, clocks, and transcript log updating smoothly at ~25 FPS
         ctx.request_repaint_after(Duration::from_millis(40));
 
-        let snap = self
-            .session
-            .as_ref()
-            .and_then(|s| s.hud_state.lock().ok().map(|g| g.clone()));
+        let snap = self.session.as_ref().and_then(|s| {
+            s.hud_state.lock().ok().map(|g| {
+                if g.history_version != self.cached_history_ver {
+                    self.cached_history_ver = g.history_version;
+                    self.cached_history = g.history.iter().cloned().collect();
+                }
+                g.clone_without_history()
+            })
+        });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             self.draw_header(ui, snap.as_ref());

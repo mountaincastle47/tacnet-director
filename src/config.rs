@@ -29,6 +29,10 @@ pub struct TacnetConfig {
     pub bed_to_radio_ratio: f32,
     /// Automatically analyze ambience loudness when loading/swapping a bed loop.
     pub auto_analyze_bed: bool,
+    /// Automatically trim oldest live comms transcript lines after `log_max_lines`.
+    pub log_auto_clear: bool,
+    /// Maximum number of lines retained in the live comms transcript log (10..=2000).
+    pub log_max_lines: usize,
 }
 
 impl Default for TacnetConfig {
@@ -48,6 +52,8 @@ impl Default for TacnetConfig {
             volume_ratio_lock: true,
             bed_to_radio_ratio: 0.30,
             auto_analyze_bed: true,
+            log_auto_clear: true,
+            log_max_lines: 150,
         }
     }
 }
@@ -209,6 +215,7 @@ impl TacnetConfig {
             self.bed_to_radio_ratio = 0.30;
         }
         self.bed_to_radio_ratio = self.bed_to_radio_ratio.clamp(0.0, 1.5);
+        self.log_max_lines = self.log_max_lines.clamp(10, 2000);
         self
     }
 }
@@ -246,6 +253,8 @@ mod tests {
             volume_ratio_lock: true,
             bed_to_radio_ratio: 0.365,
             auto_analyze_bed: true,
+            log_auto_clear: true,
+            log_max_lines: 120,
         };
         let cfg_path = tmp.join(CONFIG_FILENAME);
         cfg.save_to(&cfg_path).unwrap();

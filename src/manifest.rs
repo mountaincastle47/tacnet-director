@@ -53,6 +53,16 @@ impl BattlePhase {
         }
     }
 
+    pub fn prev(self) -> Option<Self> {
+        match self {
+            BattlePhase::Screening => None,
+            BattlePhase::ContactRoe => Some(BattlePhase::Screening),
+            BattlePhase::HeavySupport => Some(BattlePhase::ContactRoe),
+            BattlePhase::AttritionBrokenArrow => Some(BattlePhase::HeavySupport),
+            BattlePhase::EvacHammerdown => Some(BattlePhase::AttritionBrokenArrow),
+        }
+    }
+
     pub fn next(self) -> Option<Self> {
         match self {
             BattlePhase::Screening => Some(BattlePhase::ContactRoe),
@@ -83,14 +93,15 @@ impl BattlePhase {
         }
     }
 
-    /// Fraction of a full theater arc allocated to this phase.
+    /// Fraction of a full theater arc allocated to this phase (proportional to pool depth
+    /// so smaller phases advance naturally without repeating before transitioning).
     pub fn arc_weight(self) -> f64 {
         match self {
-            BattlePhase::Screening => 0.16,
-            BattlePhase::ContactRoe => 0.22,
-            BattlePhase::HeavySupport => 0.26,
+            BattlePhase::Screening => 0.11,
+            BattlePhase::ContactRoe => 0.24,
+            BattlePhase::HeavySupport => 0.33,
             BattlePhase::AttritionBrokenArrow => 0.21,
-            BattlePhase::EvacHammerdown => 0.15,
+            BattlePhase::EvacHammerdown => 0.11,
         }
     }
 
