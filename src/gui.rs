@@ -1048,106 +1048,119 @@ impl TacnetApp {
                     });
 
                     ui.add_space(6.0);
-                    // Radio Volume 0..150% (click to type exact value, or drag slider)
-                    ui.horizontal(|ui| {
-                        ui.label("Radio Vol:");
-                        let mut rv_pct = (self.config.radio_vol * 100.0).round() as f64;
-                        let box_changed = numeric_input_box(
-                            ui,
-                            "radio_vol_input",
-                            &mut rv_pct,
-                            0.0..=150.0,
-                            0,
-                            "%",
-                            52.0,
-                            true,
-                            "Click to type an exact Radio Volume percentage (0-150%) and press Enter.",
-                        );
-                        let mut rv_f32 = rv_pct as f32;
-                        let sl_changed = ui
-                            .add(
-                                egui::Slider::new(&mut rv_f32, 0.0..=150.0)
-                                    .show_value(false)
-                                    .step_by(1.0),
-                            )
-                            .on_hover_text("Drag to adjust master radio voice and RF noise volume (0%-150%). When Ratio Lock is ON, Ambience Bed volume scales proportionally.")
-                            .changed();
-                        if box_changed || sl_changed {
-                            let final_pct = if sl_changed { rv_f32 } else { rv_pct as f32 };
-                            self.config.radio_vol = (final_pct / 100.0).clamp(0.0, 1.5);
-                            if self.config.volume_ratio_lock {
-                                self.config.bed_vol = (self.config.radio_vol
-                                    * self.config.bed_to_radio_ratio)
-                                    .clamp(0.0, 1.0);
-                            }
-                            if let Some(sess) = &self.session {
-                                sess.controls.set_radio_vol(self.config.radio_vol);
-                                if self.config.volume_ratio_lock {
-                                    sess.controls.set_bed_vol(self.config.bed_vol);
-                                }
-                            }
-                            self.save_config();
-                        }
-                    });
-
-                    // RF Receiver Noise Floor (-60..-25 dBFS) + click-to-type + Mute
-                    ui.horizontal(|ui| {
-                        ui.label("RF Noise:");
-                        let mut rf_db = self.config.rf_noise_db.round() as f64;
-                        let mut changed = false;
-                        if self.config.rf_noise_muted {
-                            ui.label(
-                                RichText::new("MUTED")
-                                    .monospace()
-                                    .color(Color32::from_rgb(200, 140, 120)),
+                    const MIX_BOX_W: f32 = 68.0;
+                    const MIX_SLIDER_W: f32 = 160.0;
+                    egui::Grid::new("radio_mix_grid")
+                        .num_columns(4)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            // Row 1: Radio Volume (0..150%)
+                            ui.label("Radio Vol:");
+                            let mut rv_pct = (self.config.radio_vol * 100.0).round() as f64;
+                            let box_changed = numeric_input_box(
+                                ui,
+                                "radio_vol_input",
+                                &mut rv_pct,
+                                0.0..=150.0,
+                                0,
+                                "%",
+                                MIX_BOX_W,
+                                true,
+                                "Click to type an exact Radio Volume percentage (0-150%) and press Enter.",
                             );
-                        } else if numeric_input_box(
-                            ui,
-                            "rf_noise_input",
-                            &mut rf_db,
-                            -60.0..=-25.0,
-                            0,
-                            " dBFS",
-                            68.0,
-                            true,
-                            "Click to type an exact RF receiver noise floor in dBFS (-60 to -25) and press Enter.",
-                        ) {
-                            changed = true;
-                        }
-                        let mut rf_f32 = rf_db as f32;
-                        let sl_changed = ui
-                            .add_enabled(
-                                !self.config.rf_noise_muted,
-                                egui::Slider::new(&mut rf_f32, -60.0..=-25.0)
-                                    .show_value(false)
-                                    .step_by(1.0),
-                            )
-                            .on_hover_text("Drag to adjust the continuous band-limited SINCGARS receiver hiss floor (-60 to -25 dBFS).")
-                            .changed();
-                        if sl_changed {
-                            rf_db = rf_f32 as f64;
-                            changed = true;
-                        }
-                        let mut muted = self.config.rf_noise_muted;
-                        if ui
-                            .checkbox(&mut muted, "Mute")
-                            .on_hover_text("Mute the continuous RF receiver background hiss without affecting voice transmissions.")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if changed {
-                            self.config.rf_noise_db = (rf_db as f32).clamp(-60.0, -25.0);
-                            self.config.rf_noise_muted = muted;
-                            if let Some(sess) = &self.session {
-                                sess.controls.send(ControlCommand::SetRfNoise {
-                                    db: self.config.rf_noise_db,
-                                    muted,
-                                });
+                            let mut rv_f32 = rv_pct as f32;
+                            ui.spacing_mut().slider_width = MIX_SLIDER_W;
+                            let sl_changed = ui
+                                .add(
+                                    egui::Slider::new(&mut rv_f32, 0.0..=150.0)
+                                        .show_value(false)
+                                        .step_by(1.0),
+                                )
+                                .on_hover_text("Drag to adjust master radio voice and RF noise volume (0%-150%). When Ratio Lock is ON, Ambience Bed volume scales proportionally.")
+                                .changed();
+                            ui.label("");
+                            ui.end_row();
+
+                            if box_changed || sl_changed {
+                                let final_pct = if sl_changed { rv_f32 } else { rv_pct as f32 };
+                                self.config.radio_vol = (final_pct / 100.0).clamp(0.0, 1.5);
+                                if self.config.volume_ratio_lock {
+                                    self.config.bed_vol = (self.config.radio_vol
+                                        * self.config.bed_to_radio_ratio)
+                                        .clamp(0.0, 1.0);
+                                }
+                                if let Some(sess) = &self.session {
+                                    sess.controls.set_radio_vol(self.config.radio_vol);
+                                    if self.config.volume_ratio_lock {
+                                        sess.controls.set_bed_vol(self.config.bed_vol);
+                                    }
+                                }
+                                self.save_config();
                             }
-                            self.save_config();
-                        }
-                    });
+
+                            // Row 2: RF Receiver Noise Floor (-60..-25 dBFS) + Mute
+                            ui.label("RF Noise:");
+                            let mut rf_db = self.config.rf_noise_db.round() as f64;
+                            let mut changed = false;
+                            if self.config.rf_noise_muted {
+                                ui.add_sized(
+                                    Vec2::new(MIX_BOX_W, 20.0),
+                                    egui::Label::new(
+                                        RichText::new("MUTED")
+                                            .monospace()
+                                            .color(Color32::from_rgb(200, 140, 120)),
+                                    ),
+                                );
+                            } else if numeric_input_box(
+                                ui,
+                                "rf_noise_input",
+                                &mut rf_db,
+                                -60.0..=-25.0,
+                                0,
+                                " dBFS",
+                                MIX_BOX_W,
+                                true,
+                                "Click to type an exact RF receiver noise floor in dBFS (-60 to -25) and press Enter.",
+                            ) {
+                                changed = true;
+                            }
+                            let mut rf_f32 = rf_db as f32;
+                            ui.spacing_mut().slider_width = MIX_SLIDER_W;
+                            let sl_changed = ui
+                                .add_enabled(
+                                    !self.config.rf_noise_muted,
+                                    egui::Slider::new(&mut rf_f32, -60.0..=-25.0)
+                                        .show_value(false)
+                                        .step_by(1.0),
+                                )
+                                .on_hover_text("Drag to adjust the continuous band-limited SINCGARS receiver hiss floor (-60 to -25 dBFS).")
+                                .changed();
+                            if sl_changed {
+                                rf_db = rf_f32 as f64;
+                                changed = true;
+                            }
+                            let mut muted = self.config.rf_noise_muted;
+                            if ui
+                                .checkbox(&mut muted, "Mute")
+                                .on_hover_text("Mute the continuous RF receiver background hiss without affecting voice transmissions.")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            if changed {
+                                self.config.rf_noise_db = (rf_db as f32).clamp(-60.0, -25.0);
+                                self.config.rf_noise_muted = muted;
+                                if let Some(sess) = &self.session {
+                                    sess.controls.send(ControlCommand::SetRfNoise {
+                                        db: self.config.rf_noise_db,
+                                        muted,
+                                    });
+                                }
+                                self.save_config();
+                            }
+                        });
 
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -1303,11 +1316,12 @@ impl TacnetApp {
                             0.0..=100.0,
                             0,
                             "%",
-                            52.0,
+                            68.0,
                             true,
                             "Click to type an exact Ambience Bed volume percentage (0-100%) and press Enter.",
                         );
                         let mut bv_f32 = bv_pct as f32;
+                        ui.spacing_mut().slider_width = 160.0;
                         let sl_changed = ui
                             .add(
                                 egui::Slider::new(&mut bv_f32, 0.0..=100.0)
