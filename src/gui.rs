@@ -1048,30 +1048,33 @@ impl TacnetApp {
                     });
 
                     ui.add_space(6.0);
-                    // Radio Volume 0..150% (click percentage to type exact value, or drag slider)
+                    // Radio Volume 0..150% (click to type exact value, or drag slider)
                     ui.horizontal(|ui| {
                         ui.label("Radio Vol:");
-                        let mut rv_pct = (self.config.radio_vol * 100.0).round();
-                        let dv_changed = ui
-                            .add(
-                                egui::DragValue::new(&mut rv_pct)
-                                    .range(0.0..=150.0)
-                                    .speed(0.5)
-                                    .fixed_decimals(0)
-                                    .suffix("%"),
-                            )
-                            .on_hover_text("Click to type an exact Radio Volume percentage (0-150%) or drag horizontally.")
-                            .changed();
+                        let mut rv_pct = (self.config.radio_vol * 100.0).round() as f64;
+                        let box_changed = numeric_input_box(
+                            ui,
+                            "radio_vol_input",
+                            &mut rv_pct,
+                            0.0..=150.0,
+                            0,
+                            "%",
+                            52.0,
+                            true,
+                            "Click to type an exact Radio Volume percentage (0-150%) and press Enter.",
+                        );
+                        let mut rv_f32 = rv_pct as f32;
                         let sl_changed = ui
                             .add(
-                                egui::Slider::new(&mut rv_pct, 0.0..=150.0)
+                                egui::Slider::new(&mut rv_f32, 0.0..=150.0)
                                     .show_value(false)
                                     .step_by(1.0),
                             )
-                            .on_hover_text("Adjust master radio voice and RF noise volume (0%-150%). When Ratio Lock is ON, Ambience Bed volume scales proportionally.")
+                            .on_hover_text("Drag to adjust master radio voice and RF noise volume (0%-150%). When Ratio Lock is ON, Ambience Bed volume scales proportionally.")
                             .changed();
-                        if dv_changed || sl_changed {
-                            self.config.radio_vol = (rv_pct / 100.0).clamp(0.0, 1.5);
+                        if box_changed || sl_changed {
+                            let final_pct = if sl_changed { rv_f32 } else { rv_pct as f32 };
+                            self.config.radio_vol = (final_pct / 100.0).clamp(0.0, 1.5);
                             if self.config.volume_ratio_lock {
                                 self.config.bed_vol = (self.config.radio_vol
                                     * self.config.bed_to_radio_ratio)
@@ -1090,7 +1093,7 @@ impl TacnetApp {
                     // RF Receiver Noise Floor (-60..-25 dBFS) + click-to-type + Mute
                     ui.horizontal(|ui| {
                         ui.label("RF Noise:");
-                        let mut rf_db = self.config.rf_noise_db.round();
+                        let mut rf_db = self.config.rf_noise_db.round() as f64;
                         let mut changed = false;
                         if self.config.rf_noise_muted {
                             ui.label(
@@ -1098,29 +1101,31 @@ impl TacnetApp {
                                     .monospace()
                                     .color(Color32::from_rgb(200, 140, 120)),
                             );
-                        } else if ui
-                            .add(
-                                egui::DragValue::new(&mut rf_db)
-                                    .range(-60.0..=-25.0)
-                                    .speed(0.5)
-                                    .fixed_decimals(0)
-                                    .suffix(" dBFS"),
-                            )
-                            .on_hover_text("Click to type an exact RF receiver noise floor in dBFS (-60 to -25) or drag horizontally.")
-                            .changed()
-                        {
+                        } else if numeric_input_box(
+                            ui,
+                            "rf_noise_input",
+                            &mut rf_db,
+                            -60.0..=-25.0,
+                            0,
+                            " dBFS",
+                            68.0,
+                            true,
+                            "Click to type an exact RF receiver noise floor in dBFS (-60 to -25) and press Enter.",
+                        ) {
                             changed = true;
                         }
-                        if ui
+                        let mut rf_f32 = rf_db as f32;
+                        let sl_changed = ui
                             .add_enabled(
                                 !self.config.rf_noise_muted,
-                                egui::Slider::new(&mut rf_db, -60.0..=-25.0)
+                                egui::Slider::new(&mut rf_f32, -60.0..=-25.0)
                                     .show_value(false)
                                     .step_by(1.0),
                             )
-                            .on_hover_text("Adjust the continuous band-limited SINCGARS receiver hiss floor (-60 to -25 dBFS).")
-                            .changed()
-                        {
+                            .on_hover_text("Drag to adjust the continuous band-limited SINCGARS receiver hiss floor (-60 to -25 dBFS).")
+                            .changed();
+                        if sl_changed {
+                            rf_db = rf_f32 as f64;
                             changed = true;
                         }
                         let mut muted = self.config.rf_noise_muted;
@@ -1132,7 +1137,7 @@ impl TacnetApp {
                             changed = true;
                         }
                         if changed {
-                            self.config.rf_noise_db = rf_db.clamp(-60.0, -25.0);
+                            self.config.rf_noise_db = (rf_db as f32).clamp(-60.0, -25.0);
                             self.config.rf_noise_muted = muted;
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::SetRfNoise {
@@ -1290,27 +1295,30 @@ impl TacnetApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label("Bed Vol:");
-                        let mut bv_pct = (self.config.bed_vol * 100.0).round();
-                        let dv_changed = ui
-                            .add(
-                                egui::DragValue::new(&mut bv_pct)
-                                    .range(0.0..=100.0)
-                                    .speed(0.5)
-                                    .fixed_decimals(0)
-                                    .suffix("%"),
-                            )
-                            .on_hover_text("Click to type an exact Ambience Bed volume percentage (0-100%) or drag horizontally.")
-                            .changed();
+                        let mut bv_pct = (self.config.bed_vol * 100.0).round() as f64;
+                        let box_changed = numeric_input_box(
+                            ui,
+                            "bed_vol_input",
+                            &mut bv_pct,
+                            0.0..=100.0,
+                            0,
+                            "%",
+                            52.0,
+                            true,
+                            "Click to type an exact Ambience Bed volume percentage (0-100%) and press Enter.",
+                        );
+                        let mut bv_f32 = bv_pct as f32;
                         let sl_changed = ui
                             .add(
-                                egui::Slider::new(&mut bv_pct, 0.0..=100.0)
+                                egui::Slider::new(&mut bv_f32, 0.0..=100.0)
                                     .show_value(false)
                                     .step_by(1.0),
                             )
-                            .on_hover_text("Adjust the background ambience bed volume (0%-100%). When Ratio Lock is ON, adjusting this updates the locked bed-to-radio ratio.")
+                            .on_hover_text("Drag to adjust the background ambience bed volume (0%-100%). When Ratio Lock is ON, adjusting this updates the locked bed-to-radio ratio.")
                             .changed();
-                        if dv_changed || sl_changed {
-                            self.config.bed_vol = (bv_pct / 100.0).clamp(0.0, 1.0);
+                        if box_changed || sl_changed {
+                            let final_pct = if sl_changed { bv_f32 } else { bv_pct as f32 };
+                            self.config.bed_vol = (final_pct / 100.0).clamp(0.0, 1.0);
                             if self.config.volume_ratio_lock && self.config.radio_vol > 0.01 {
                                 self.config.bed_to_radio_ratio =
                                     (self.config.bed_vol / self.config.radio_vol).clamp(0.0, 1.5);
@@ -1523,21 +1531,21 @@ impl TacnetApp {
                         ui.checkbox(&mut self.auto_scroll, "Auto-scroll")
                             .on_hover_text("Automatically keep the comms log scrolled to the newest incoming transmission.");
 
-                        let mut max_lines = self.config.log_max_lines;
+                        let mut max_lines_f = self.config.log_max_lines as f64;
                         let mut auto_clear = self.config.log_auto_clear;
                         let mut log_cfg_changed = false;
 
-                        if ui
-                            .add_enabled(
-                                auto_clear,
-                                egui::DragValue::new(&mut max_lines)
-                                    .range(10..=2000)
-                                    .speed(5)
-                                    .suffix(" lines"),
-                            )
-                            .on_hover_text("Click to type the maximum transcript lines retained before oldest lines auto-clear (10-2000). Keeps multi-hour sessions zero-lag.")
-                            .changed()
-                        {
+                        if numeric_input_box(
+                            ui,
+                            "log_max_lines_input",
+                            &mut max_lines_f,
+                            10.0..=2000.0,
+                            0,
+                            " lines",
+                            74.0,
+                            auto_clear,
+                            "Click to type the maximum transcript lines retained before oldest lines auto-clear (10-2000) and press Enter.",
+                        ) {
                             log_cfg_changed = true;
                         }
                         if ui
@@ -1549,7 +1557,7 @@ impl TacnetApp {
                         }
                         if log_cfg_changed {
                             self.config.log_auto_clear = auto_clear;
-                            self.config.log_max_lines = max_lines.clamp(10, 2000);
+                            self.config.log_max_lines = (max_lines_f.round() as usize).clamp(10, 2000);
                             if let Some(sess) = &self.session {
                                 sess.controls.send(ControlCommand::SetLogLimit {
                                     auto_clear: self.config.log_auto_clear,
@@ -1646,11 +1654,16 @@ impl TacnetApp {
                     .spacing([18.0, 10.0])
                     .show(ui, |ui| {
                         ui.label("Duration (minutes):");
-                        ui.add(
-                            egui::DragValue::new(&mut self.export_minutes)
-                                .range(0.5..=240.0)
-                                .speed(0.5)
-                                .suffix(" min"),
+                        numeric_input_box(
+                            ui,
+                            "export_duration_input",
+                            &mut self.export_minutes,
+                            0.5..=240.0,
+                            1,
+                            " min",
+                            86.0,
+                            true,
+                            "Click to type the offline export length in minutes (0.5-240) and press Enter.",
                         );
                         ui.end_row();
 
@@ -1932,5 +1945,110 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         let cut: String = s.chars().take(max_chars - 3).collect();
         format!("{}...", cut)
+    }
+}
+
+fn parse_numeric_input(raw: &str, range: &std::ops::RangeInclusive<f64>) -> Option<f64> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '-' || *c == '+' || *c == '.')
+        .collect();
+    let v = cleaned.parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v.clamp(*range.start(), *range.end()))
+}
+
+/// Click-to-type numeric box backed by `TextEdit::singleline` (shows standard text I-beam cursor
+/// instead of horizontal drag arrows, selects all text on focus, and commits on Enter or blur).
+#[allow(clippy::too_many_arguments)]
+fn numeric_input_box(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    suffix: &str,
+    width: f32,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let buf_id = id.with("edit_buf");
+
+    let mut text = ui
+        .memory(|m| m.data.get_temp::<String>(buf_id))
+        .unwrap_or_else(|| format!("{:.*}{}", decimals, *value, suffix));
+
+    let resp = ui
+        .add_enabled(
+            enabled,
+            egui::TextEdit::singleline(&mut text)
+                .id(id)
+                .desired_width(width)
+                .horizontal_align(egui::Align::Center),
+        )
+        .on_hover_text(tooltip);
+
+    if resp.gained_focus() {
+        let bare = format!("{:.*}", decimals, *value);
+        let char_len = bare.chars().count();
+        ui.memory_mut(|m| m.data.insert_temp(buf_id, bare));
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(char_len),
+            )));
+            state.store(ui.ctx(), id);
+        }
+        return false;
+    }
+
+    let mut committed = false;
+    if resp.has_focus() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.memory_mut(|m| m.data.remove::<String>(buf_id));
+            resp.surrender_focus();
+            return false;
+        }
+        ui.memory_mut(|m| m.data.insert_temp(buf_id, text.clone()));
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some(parsed) = parse_numeric_input(&text, &range) {
+                if (parsed - *value).abs() > 1e-6 {
+                    *value = parsed;
+                    committed = true;
+                }
+            }
+            ui.memory_mut(|m| m.data.remove::<String>(buf_id));
+            resp.surrender_focus();
+            return committed;
+        }
+    } else if resp.lost_focus() {
+        if let Some(parsed) = parse_numeric_input(&text, &range) {
+            if (parsed - *value).abs() > 1e-6 {
+                *value = parsed;
+                committed = true;
+            }
+        }
+        ui.memory_mut(|m| m.data.remove::<String>(buf_id));
+    }
+
+    committed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_numeric_input_handles_units_and_clamping() {
+        assert_eq!(parse_numeric_input("75%", &(0.0..=150.0)), Some(75.0));
+        assert_eq!(parse_numeric_input(" 220% ", &(0.0..=150.0)), Some(150.0));
+        assert_eq!(parse_numeric_input("-45 dBFS", &(-60.0..=-25.0)), Some(-45.0));
+        assert_eq!(parse_numeric_input("-10", &(-60.0..=-25.0)), Some(-25.0));
+        assert_eq!(parse_numeric_input("250 lines", &(10.0..=2000.0)), Some(250.0));
+        assert_eq!(parse_numeric_input("30.5 min", &(0.5..=240.0)), Some(30.5));
+        assert_eq!(parse_numeric_input("not a number", &(0.0..=100.0)), None);
     }
 }
