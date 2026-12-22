@@ -39,8 +39,9 @@ pub fn decode_flac_mono(path: &Path) -> Result<Vec<f32>> {
     let mut reader = claxon::FlacReader::open(path)
         .with_context(|| format!("Failed to open FLAC clip {}", path.display()))?;
     let info = reader.streaminfo();
-    let channels = info.channels as usize;
-    let scale = 1.0_f32 / ((1_u64 << (info.bits_per_sample - 1)) as f32);
+    let channels = (info.channels as usize).max(1);
+    let bps = info.bits_per_sample.clamp(1, 32);
+    let scale = 1.0_f32 / ((1_u64 << (bps - 1)) as f32);
 
     let mut out = Vec::with_capacity(info.samples.unwrap_or(0) as usize);
     if channels == 1 {
@@ -593,16 +594,22 @@ impl BedStreamer {
 
     fn decode_next_packet_into_fifo(&mut self) -> bool {
         let mut reopened_this_call = false;
+        let mut consecutive_skips = 0usize;
         loop {
+            if consecutive_skips >= 64 {
+                return false;
+            }
             match self.format.next_packet() {
                 Ok(Some(packet)) => {
                     if packet.track_id != self.track_id {
+                        consecutive_skips += 1;
                         continue;
                     }
                     match self.decoder.decode(&packet) {
                         Ok(audio_buf) => {
                             let frames = audio_buf.frames();
                             if frames == 0 {
+                                consecutive_skips += 1;
                                 continue;
                             }
                             let ch = audio_buf.num_planes().max(1);
@@ -622,7 +629,10 @@ impl BedStreamer {
                             }
                             return true;
                         }
-                        Err(SymphError::DecodeError(_)) => continue,
+                        Err(SymphError::DecodeError(_)) => {
+                            consecutive_skips += 1;
+                            continue;
+                        }
                         Err(_) => {
                             if reopened_this_call || self.rewind_seamless().is_err() {
                                 return false;
@@ -861,6 +871,8 @@ pub struct MixEngine {
     pub bed: Option<BedStreamer>,
     pub limiter: MasterLimiter,
     pub radio_vol: f32,
+    /// Smooth 15 ms click-free effective radio gain (prevents zipper clicks on slider drags/typed jumps).
+    radio_gain_current: f32,
     pub bed_vol: f32,
     pub bed_enabled: bool,
     /// Smooth 30 ms click-free effective bed gain (ramps toward `if bed_enabled { bed_vol } else { 0.0 }`).
@@ -868,7 +880,8 @@ pub struct MixEngine {
     bed_ramp_step: f32,
     current_clip: Vec<f32>,
     current_pos: usize,
-    current_pan: f32,
+    pan_gain_l: f32,
+    pan_gain_r: f32,
 }
 
 impl MixEngine {
@@ -881,6 +894,11 @@ impl MixEngine {
         bed_vol: f32,
         bed_enabled: bool,
     ) -> Self {
+        let init_radio_vol = if radio_vol.is_finite() {
+            radio_vol.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
         let init_bed_gain = if bed_enabled && bed.is_some() {
             bed_vol.clamp(0.0, 2.0)
         } else {
@@ -890,14 +908,16 @@ impl MixEngine {
             rf_noise: RfNoiseGen::new(seed ^ 0x55AA_33CC, rf_noise_db, rf_noise_muted),
             bed,
             limiter: MasterLimiter::new(INTERNAL_SR, LIMITER_CEILING),
-            radio_vol,
+            radio_vol: init_radio_vol,
+            radio_gain_current: init_radio_vol,
             bed_vol,
             bed_enabled,
             bed_gain_current: init_bed_gain,
             bed_ramp_step: 1.0 / (BED_RAMP_FRAMES as f32),
             current_clip: Vec::new(),
             current_pos: 0,
-            current_pan: 0.0,
+            pan_gain_l: 1.0,
+            pan_gain_r: 1.0,
         }
     }
 
@@ -931,27 +951,44 @@ impl MixEngine {
     pub fn load_radio_buffer(&mut self, samples: Vec<f32>, pan: f32) {
         self.current_clip = samples;
         self.current_pos = 0;
-        self.current_pan = pan.clamp(-0.5, 0.5);
+        let clamped_pan = if pan.is_finite() {
+            pan.clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let angle = (clamped_pan + 1.0) * (PI * 0.25);
+        self.pan_gain_l = angle.cos() * std::f32::consts::SQRT_2;
+        self.pan_gain_r = angle.sin() * std::f32::consts::SQRT_2;
     }
 
     /// Render a single stereo frame at 48000 Hz through radio mixer + smooth-ramped bed + RF noise + brickwall limiter.
     #[inline]
     pub fn next_frame_48k(&mut self) -> (f32, f32) {
-        let rf = self.rf_noise.next_sample() * self.radio_vol;
+        // Smooth 15 ms click-free gain ramp for Radio Volume changes
+        let target_radio = if self.radio_vol.is_finite() {
+            self.radio_vol.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let rdiff = target_radio - self.radio_gain_current;
+        let rstep = 1.0 / 720.0_f32; // ~15 ms @ 48 kHz
+        if rdiff.abs() <= rstep {
+            self.radio_gain_current = target_radio;
+        } else {
+            self.radio_gain_current += rdiff.signum() * rstep;
+        }
+
+        let rf = self.rf_noise.next_sample() * self.radio_gain_current;
         let radio = if self.current_pos < self.current_clip.len() {
-            let s = self.current_clip[self.current_pos] * self.radio_vol;
+            let s = self.current_clip[self.current_pos] * self.radio_gain_current;
             self.current_pos += 1;
             s
         } else {
             0.0
         };
 
-        let angle = (self.current_pan + 1.0) * (PI * 0.25);
-        let gain_l = angle.cos() * std::f32::consts::SQRT_2;
-        let gain_r = angle.sin() * std::f32::consts::SQRT_2;
-
-        let mut mix_l = radio * gain_l + rf;
-        let mut mix_r = radio * gain_r + rf;
+        let mut mix_l = radio * self.pan_gain_l + rf;
+        let mut mix_r = radio * self.pan_gain_r + rf;
 
         // Smooth 30 ms click-free gain ramp for Ambience Bed toggle & volume slider
         let target_bed_gain = if self.bed_enabled && self.bed.is_some() {
@@ -1174,5 +1211,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stress_dsp_chaos_radio_vol_ramp_spikes_and_all_sample_rates() {
+        let mut mix = MixEngine::new(999, -42.0, false, None, 1.0, 0.30, false);
+        // Load a hot buffer containing normal signal + nuclear spikes + NaN/Inf
+        let mut buf = vec![0.4_f32; 4500];
+        buf[1200] = 100.0;
+        buf[1201] = -100.0;
+        buf[1300] = f32::NAN;
+        buf[1301] = f32::INFINITY;
+        buf[1302] = f32::NEG_INFINITY;
+        mix.load_radio_buffer(buf, 0.25);
+
+        // Prime past the 5 ms (240-frame) limiter lookahead delay, then step-jump radio_vol 1.0 -> 0.0
+        let mut max_delta = 0.0_f32;
+        let mut prev_l = 0.0_f32;
+        for i in 0..4500 {
+            if i == 350 {
+                mix.radio_vol = 0.0;
+            }
+            if i == 2000 {
+                mix.radio_vol = 1.5;
+            }
+            if i == 3000 {
+                mix.skip_current_clip();
+            }
+            let (l, r) = mix.next_frame_48k();
+            assert!(l.is_finite() && r.is_finite(), "Non-finite output at frame {}", i);
+            let peak_db = lin_to_db(l.abs().max(r.abs()));
+            assert!(peak_db <= -1.40, "Limiter ceiling breached at frame {}: {:.2} dBFS", i, peak_db);
+            // Measure smoothness across the 1.0 -> 0.0 radio_vol ramp (after 240-frame limiter delay)
+            if i > 360 && i < 1150 {
+                max_delta = max_delta.max((l - prev_l).abs());
+            }
+            prev_l = l;
+        }
+        assert!(max_delta < 0.02, "Radio volume jump clicked: max_delta={}", max_delta);
+
+        // Verify StereoResampler across 44.1 kHz, 48 kHz, 96 kHz, 192 kHz
+        for out_sr in [44_100_u32, 48_000, 96_000, 192_000] {
+            let mut rs = StereoResampler::new(INTERNAL_SR, out_sr);
+            let mut out = Vec::new();
+            let mut idx = 0usize;
+            rs.render_into(&mut out, 2048, || {
+                idx += 1;
+                let s = (2.0 * PI * 440.0 * (idx as f32) / (INTERNAL_SR as f32)).sin() * 0.5;
+                (s, -s)
+            });
+            assert_eq!(out.len(), 2048 * 2);
+            assert!(out.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+        }
+
+        // Verify corrupt/non-audio file returns Err cleanly without panic or hang
+        let bad = std::env::temp_dir().join("tacnet_corrupt_bed.opus");
+        std::fs::write(&bad, b"this is definitely not an opus stream 1234567890").unwrap();
+        assert!(BedStreamer::open(&bad).is_err());
+        assert!(analyze_bed_loudness(&bad).is_err());
+        let _ = std::fs::remove_file(&bad);
     }
 }

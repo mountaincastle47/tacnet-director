@@ -422,4 +422,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn stress_decode_all_346_clips_and_sfx_if_present() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mp = dir.join("manifest.json");
+        if !mp.exists() {
+            return;
+        }
+        let m = Manifest::load(&dir).unwrap();
+        let mut decoded_clips = 0usize;
+        let mut decoded_sfx = 0usize;
+
+        for ex in &m.exchanges {
+            for t in &ex.turns {
+                let p = m.clip_full_path(&t.clip_path);
+                let samples = crate::dsp::decode_flac_mono(&p)
+                    .unwrap_or_else(|e| panic!("Failed to decode {}: {}", t.clip_path, e));
+                assert!(!samples.is_empty(), "Empty clip {}", t.clip_path);
+                let mut sum_sq = 0.0_f64;
+                let mut peak = 0.0_f32;
+                for &s in &samples {
+                    assert!(s.is_finite(), "Non-finite sample in {}", t.clip_path);
+                    peak = peak.max(s.abs());
+                    sum_sq += (s as f64) * (s as f64);
+                }
+                let rms_db = crate::dsp::lin_to_db((sum_sq / samples.len() as f64).sqrt() as f32);
+                assert!(rms_db > -45.0, "Clip {} appears silent ({:.2} dBFS)", t.clip_path, rms_db);
+                assert!(peak <= 1.001, "Clip {} exceeds 0 dBFS ({:.3})", t.clip_path, peak);
+                let actual_s = samples.len() as f64 / 48_000.0;
+                assert!(
+                    (actual_s - t.duration_s).abs() <= 0.25,
+                    "Duration mismatch in {}: manifest={:.2}s actual={:.2}s",
+                    t.clip_path,
+                    t.duration_s,
+                    actual_s
+                );
+                decoded_clips += 1;
+            }
+        }
+
+        for s in &m.sfx {
+            let p = m.clip_full_path(&s.path);
+            let samples = crate::dsp::decode_flac_mono(&p)
+                .unwrap_or_else(|e| panic!("Failed to decode SFX {}: {}", s.path, e));
+            assert!(!samples.is_empty());
+            assert!(samples.iter().all(|x| x.is_finite()));
+            decoded_sfx += 1;
+        }
+
+        println!(
+            "Full FLAC stress decode passed: {} speech clips + {} SFX clips verified (0 corrupt, 0 silent, 0 NaN)",
+            decoded_clips, decoded_sfx
+        );
+    }
 }

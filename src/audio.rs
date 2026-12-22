@@ -819,6 +819,12 @@ impl LiveSession {
         let (new_stream, new_prod, new_sr, new_ch) =
             open_device_stream(&device, Arc::clone(&self.controls))?;
 
+        // Start playback on the new device BEFORE swapping the producer sink so a failing/exclusive
+        // endpoint never strands the currently active device silent.
+        new_stream
+            .play()
+            .context("Failed to start playback on newly selected WASAPI device")?;
+
         self.controls.send(ControlCommand::SwitchOutputSink {
             prod: new_prod,
             device_id: info.id.clone(),
@@ -828,11 +834,6 @@ impl LiveSession {
             device_notice,
         });
 
-        // Give the producer thread a brief moment to prefill the new ringbuf before starting playback
-        thread::sleep(Duration::from_millis(45));
-        new_stream
-            .play()
-            .context("Failed to start playback on newly selected WASAPI device")?;
         self.stream = new_stream;
         Ok(info)
     }
@@ -863,13 +864,16 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
+    let ramp_step = 1.0_f32 / ((config.sample_rate.max(8_000) as f32) * 0.010); // 10 ms click-free pause ramp
+    let mut pause_gain = 1.0_f32;
     let stream = device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &OutputCallbackInfo| {
                 let paused = controls.paused.load(Ordering::Relaxed)
                     || controls.quit.load(Ordering::Relaxed);
-                if paused {
+
+                if paused && pause_gain <= 1e-6 {
                     let zero = T::from_sample(0.0_f32);
                     for s in data.iter_mut() {
                         *s = zero;
@@ -878,8 +882,22 @@ where
                 }
 
                 for frame in data.chunks_mut(channels) {
-                    let l = cons.try_pop().unwrap_or(0.0_f32);
-                    let r = cons.try_pop().unwrap_or(0.0_f32);
+                    if paused {
+                        pause_gain = (pause_gain - ramp_step).max(0.0);
+                    } else if pause_gain < 1.0 {
+                        pause_gain = (pause_gain + ramp_step).min(1.0);
+                    }
+
+                    let (raw_l, raw_r) = if pause_gain > 1e-6 && cons.occupied_len() >= 2 {
+                        (
+                            cons.try_pop().unwrap_or(0.0_f32),
+                            cons.try_pop().unwrap_or(0.0_f32),
+                        )
+                    } else {
+                        (0.0_f32, 0.0_f32)
+                    };
+                    let l = raw_l * pause_gain;
+                    let r = raw_r * pause_gain;
                     match channels {
                         0 => {}
                         1 => {

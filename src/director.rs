@@ -1236,4 +1236,68 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn stress_director_rapid_user_command_fuzzing() {
+        let dir_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let manifest = if dir_path.join("manifest.json").exists() {
+            Manifest::load(&dir_path).unwrap()
+        } else {
+            synthetic_manifest()
+        };
+
+        let mut director = Director::new(
+            manifest,
+            DirectorConfig {
+                seed: 555_1234,
+                arc_minutes: 10.0,
+                start_phase: BattlePhase::Screening,
+                no_eas: false,
+            },
+        );
+        let mut rng = ChaCha8Rng::seed_from_u64(0xDEAD_BEEF);
+        let mut eas_blocked = false;
+        let mut transmits = 0usize;
+        let mut hops = 0usize;
+
+        for step in 0..2000 {
+            if step % 7 == 0 {
+                match rng.random_range(0..5) {
+                    0 => director.escalate_phase(),
+                    1 => director.trigger_freq_hop(),
+                    2 => {
+                        let p = BattlePhase::ALL[rng.random_range(0..5)];
+                        director.set_phase(p);
+                    }
+                    3 => {
+                        eas_blocked = !eas_blocked;
+                        director.set_no_eas(eas_blocked);
+                    }
+                    _ => {}
+                }
+            }
+            match director.next_event() {
+                ScheduledEvent::Transmit {
+                    category,
+                    is_eas,
+                    post_gap_ms,
+                    ..
+                } => {
+                    transmits += 1;
+                    if eas_blocked {
+                        assert!(!is_eas, "EAS broadcast leaked while no_eas=true");
+                    }
+                    if category != ExchangeCategory::Hammerdown {
+                        assert!(post_gap_ms <= 2300, "Excessive gap {}ms", post_gap_ms);
+                    }
+                }
+                ScheduledEvent::FreqHopSweep { sweep_ms, .. } => {
+                    hops += 1;
+                    assert!((1000..=3000).contains(&sweep_ms));
+                }
+            }
+        }
+        assert!(transmits > 1500);
+        assert!(hops >= 1);
+    }
 }

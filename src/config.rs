@@ -200,20 +200,39 @@ impl TacnetConfig {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let clean = self.clone().sanitized();
         let json = serde_json::to_string_pretty(&clean)?;
+        let tmp_path = path.with_extension("json.tmp");
+        if fs::write(&tmp_path, &json).is_ok() {
+            if fs::rename(&tmp_path, path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
         fs::write(path, json)
             .with_context(|| format!("Failed to save config to {}", path.display()))?;
         Ok(())
     }
 
     pub fn sanitized(mut self) -> Self {
+        if !self.radio_vol.is_finite() {
+            self.radio_vol = 1.0;
+        }
+        if !self.bed_vol.is_finite() {
+            self.bed_vol = 0.30;
+        }
+        if !self.rf_noise_db.is_finite() {
+            self.rf_noise_db = -42.0;
+        }
+        if !self.arc_minutes.is_finite() {
+            self.arc_minutes = 25.0;
+        }
+        if !self.bed_to_radio_ratio.is_finite() {
+            self.bed_to_radio_ratio = 0.30;
+        }
         self.radio_vol = self.radio_vol.clamp(0.0, 1.5);
         self.bed_vol = self.bed_vol.clamp(0.0, 1.0);
         self.rf_noise_db = self.rf_noise_db.clamp(-60.0, -25.0);
         self.start_phase = self.start_phase.clamp(1, 5);
         self.arc_minutes = self.arc_minutes.clamp(1.0, 240.0);
-        if !self.bed_to_radio_ratio.is_finite() {
-            self.bed_to_radio_ratio = 0.30;
-        }
         self.bed_to_radio_ratio = self.bed_to_radio_ratio.clamp(0.0, 1.5);
         self.log_max_lines = self.log_max_lines.clamp(10, 2000);
         self
@@ -265,5 +284,53 @@ mod tests {
         assert!(resolved.exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn config_handles_nan_infinity_corrupt_json_and_legacy_files() {
+        let dirty = TacnetConfig {
+            radio_vol: f32::NAN,
+            bed_vol: f32::INFINITY,
+            bed_enabled: true,
+            selected_bed: None,
+            rf_noise_db: f32::NEG_INFINITY,
+            rf_noise_muted: false,
+            eas_enabled: true,
+            start_phase: 99,
+            arc_minutes: f64::NAN,
+            output_device_id: None,
+            output_device_name: None,
+            volume_ratio_lock: true,
+            bed_to_radio_ratio: f32::NAN,
+            auto_analyze_bed: true,
+            log_auto_clear: true,
+            log_max_lines: 0,
+        }
+        .sanitized();
+
+        assert!(dirty.radio_vol.is_finite() && (0.0..=1.5).contains(&dirty.radio_vol));
+        assert!(dirty.bed_vol.is_finite() && (0.0..=1.0).contains(&dirty.bed_vol));
+        assert!(dirty.rf_noise_db.is_finite() && (-60.0..=-25.0).contains(&dirty.rf_noise_db));
+        assert!(dirty.arc_minutes.is_finite() && (1.0..=240.0).contains(&dirty.arc_minutes));
+        assert!(dirty.bed_to_radio_ratio.is_finite() && (0.0..=1.5).contains(&dirty.bed_to_radio_ratio));
+        assert_eq!(dirty.start_phase, 5);
+        assert_eq!(dirty.log_max_lines, 10);
+
+        // Corrupt JSON falls back cleanly to defaults
+        let tmp = std::env::temp_dir().join("tacnet_corrupt_cfg_test.json");
+        fs::write(&tmp, "{not valid json!!!").unwrap();
+        let fallback = TacnetConfig::load_from(&tmp);
+        assert_eq!(fallback, TacnetConfig::default());
+
+        // Legacy partial JSON preserves existing fields and fills new defaults
+        fs::write(&tmp, r#"{"radio_vol": 0.65, "bed_vol": 0.20}"#).unwrap();
+        let legacy = TacnetConfig::load_from(&tmp);
+        assert!((legacy.radio_vol - 0.65).abs() < 1e-6);
+        assert!((legacy.bed_vol - 0.20).abs() < 1e-6);
+        assert!(legacy.volume_ratio_lock);
+        assert!(legacy.log_auto_clear);
+        assert_eq!(legacy.log_max_lines, 150);
+
+        let _ = fs::remove_file(&tmp);
     }
 }

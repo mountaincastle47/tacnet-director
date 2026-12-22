@@ -60,8 +60,8 @@ pub struct ExportReport {
 /// Render an N-minute unique radio net session faster-than-realtime using the exact
 /// same Director + DSP + Bed + MasterLimiter pipeline as live mode.
 pub fn run_export(manifest: Manifest, opts: &ExportOptions) -> Result<ExportReport> {
-    if opts.minutes <= 0.0 {
-        bail!("--export-minutes must be positive");
+    if !opts.minutes.is_finite() || opts.minutes <= 0.0 {
+        bail!("--export-minutes must be a positive finite number");
     }
 
     let total_frames = ((opts.minutes * 60.0) * (INTERNAL_SR as f64)).round() as usize;
@@ -167,7 +167,9 @@ pub fn run_export(manifest: Manifest, opts: &ExportOptions) -> Result<ExportRepo
             r *= g;
         }
 
-        assert!(l.is_finite() && r.is_finite(), "Non-finite sample during export");
+        if !l.is_finite() || !r.is_finite() {
+            bail!("Non-finite sample encountered during export at frame {}", frame_idx);
+        }
         peak_lin = peak_lin.max(l.abs()).max(r.abs());
         sum_sq += (l as f64) * (l as f64) + (r as f64) * (r as f64);
 
@@ -207,8 +209,9 @@ pub fn run_export(manifest: Manifest, opts: &ExportOptions) -> Result<ExportRepo
         "opus" => {
             let tmp_flac = opts.out_path.with_extension("tmp.flac");
             write_flac_i16(&tmp_flac, &interleaved_i32)?;
-            transcode_to_opus(&tmp_flac, &opts.out_path)?;
+            let trans_res = transcode_to_opus(&tmp_flac, &opts.out_path);
             let _ = std::fs::remove_file(&tmp_flac);
+            trans_res?;
             opus_path = Some(opts.out_path.clone());
         }
         _ => {
@@ -292,21 +295,28 @@ fn write_wav_i16(path: &Path, samples_interleaved: &[i32]) -> Result<()> {
 }
 
 fn transcode_to_opus(src: &Path, dst: &Path) -> Result<()> {
-    let status = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-v",
-            "warning",
-            "-i",
-            src.to_str().unwrap_or_default(),
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "128k",
-            "-vbr",
-            "on",
-            dst.to_str().unwrap_or_default(),
-        ])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-v",
+        "warning",
+        "-i",
+        src.to_str().unwrap_or_default(),
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "128k",
+        "-vbr",
+        "on",
+        dst.to_str().unwrap_or_default(),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd
         .status()
         .context("Failed to invoke ffmpeg for .opus conversion (ensure ffmpeg is in PATH)")?;
     if !status.success() {
@@ -414,6 +424,109 @@ mod tests {
         assert!(r1.rms_dbfs > -35.0, "Export silent: {} dBFS", r1.rms_dbfs);
         assert!(r1.peak_dbfs <= -1.40, "Export clipped: {:.2} dBFS", r1.peak_dbfs);
         assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p2).unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stress_export_wav_cancellation_and_invalid_durations() {
+        let tmp_dir = std::env::temp_dir().join("tacnet_export_stress_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let clips_dir = tmp_dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        write_mono_tone_flac(&clips_dir.join("t0.flac"), 700.0, 24_000);
+
+        let mut manifest = Manifest {
+            version: 1,
+            sample_rate: INTERNAL_SR,
+            channels: 1,
+            sfx: vec![],
+            exchanges: vec![Exchange {
+                id: "syn_wav".to_string(),
+                source_video: "synthetic".to_string(),
+                category: ExchangeCategory::AmbientCheckin,
+                phase: BattlePhase::Screening,
+                primary_callsigns: vec!["Overlord".to_string()],
+                turns: vec![Turn {
+                    turn_index: 0,
+                    clip_path: "clips/t0.flac".to_string(),
+                    duration_s: 0.5,
+                    speaker_callsign: "Overlord".to_string(),
+                    transcript: "Radio check.".to_string(),
+                    allow_interleave_after: false,
+                    min_gap_ms: 400,
+                    max_gap_ms: 600,
+                }],
+                collision_families: BTreeSet::new(),
+            }],
+            assets_dir: tmp_dir.clone(),
+        };
+        manifest.validate_and_index().unwrap();
+
+        // 1) Invalid durations must fail cleanly
+        for bad_min in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let opts = ExportOptions {
+                minutes: bad_min,
+                out_path: tmp_dir.join("bad.flac"),
+                also_opus: false,
+                director_cfg: DirectorConfig::default(),
+                bed_path: None,
+                radio_vol: 1.0,
+                bed_vol: 0.3,
+                rf_noise_db: -42.0,
+                rf_noise_muted: false,
+                progress_permille: None,
+                cancel_flag: None,
+            };
+            assert!(run_export(manifest.clone(), &opts).is_err());
+        }
+
+        // 2) Pre-set cancel flag aborts cleanly without writing output
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel_opts = ExportOptions {
+            minutes: 0.2,
+            out_path: tmp_dir.join("cancelled.flac"),
+            also_opus: false,
+            director_cfg: DirectorConfig::default(),
+            bed_path: None,
+            radio_vol: 1.0,
+            bed_vol: 0.3,
+            rf_noise_db: -42.0,
+            rf_noise_muted: false,
+            progress_permille: None,
+            cancel_flag: Some(cancel),
+        };
+        assert!(run_export(manifest.clone(), &cancel_opts).is_err());
+        assert!(!tmp_dir.join("cancelled.flac").exists());
+
+        // 3) WAV export produces valid non-clipping 48 kHz stereo WAV + transcript
+        let wav_path = tmp_dir.join("ok.wav");
+        let wav_opts = ExportOptions {
+            minutes: 0.05,
+            out_path: wav_path.clone(),
+            also_opus: false,
+            director_cfg: DirectorConfig {
+                seed: 4242,
+                arc_minutes: 10.0,
+                start_phase: BattlePhase::Screening,
+                no_eas: false,
+            },
+            bed_path: None,
+            radio_vol: 1.0,
+            bed_vol: 0.3,
+            rf_noise_db: -42.0,
+            rf_noise_muted: false,
+            progress_permille: None,
+            cancel_flag: None,
+        };
+        let rep = run_export(manifest, &wav_opts).unwrap();
+        assert!(wav_path.exists());
+        assert!(rep.transcript_path.exists());
+        assert!(rep.peak_dbfs <= -1.40);
+
+        let reader = hound::WavReader::open(&wav_path).unwrap();
+        assert_eq!(reader.spec().sample_rate, INTERNAL_SR);
+        assert_eq!(reader.spec().channels, 2);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
