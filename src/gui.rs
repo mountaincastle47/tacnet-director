@@ -62,10 +62,18 @@ pub struct GuiLaunchArgs {
     pub manifest: Result<Manifest, String>,
 }
 
+const APP_ICON_RGBA: &[u8] = include_bytes!("../icons/tacnet_64.rgba");
+
 pub fn run_gui(args: GuiLaunchArgs) -> Result<()> {
+    let icon = Arc::new(egui::IconData {
+        rgba: APP_ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TACNET DIRECTOR")
+            .with_icon(icon)
             .with_inner_size([1080.0, 740.0])
             .with_min_inner_size([840.0, 580.0]),
         ..Default::default()
